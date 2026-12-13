@@ -1,0 +1,402 @@
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_SETTINGS,
+  POLLINATIONS_STEALTH_MODEL,
+  POLLINATIONS_STEALTH_PROVIDER
+} from "./constants.js";
+import type {
+  ProviderSettings,
+  PublicSettings,
+  Settings,
+  SettingsUpdate
+} from "./types.js";
+
+const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+export const settingsPath = resolve(process.env.AI_PROXY_SETTINGS || resolve(projectRoot, "settings.json"));
+
+export class SettingsValidationError extends Error {
+  statusCode: number = 400;
+}
+
+function object(value: unknown, name: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new SettingsValidationError(`${name} must be an object.`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function text(value: unknown, name: string, maxLength = 500): string {
+  if (typeof value !== "string" || !value.trim() || value.length > maxLength) {
+    throw new SettingsValidationError(`${name} must be a non-empty string of at most ${maxLength} characters.`);
+  }
+  return value.trim();
+}
+
+function optionalText(value: unknown, name: string, maxLength: number): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.length > maxLength) {
+    throw new SettingsValidationError(`${name} must be a string of at most ${maxLength} characters.`);
+  }
+  return value.trim() || undefined;
+}
+
+function boolean(value: unknown, name: string): boolean {
+  if (typeof value !== "boolean") throw new SettingsValidationError(`${name} must be true or false.`);
+  return value;
+}
+
+function numberInRange(value: unknown, name: string, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new SettingsValidationError(`${name} must be an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
+
+function validateBaseUrl(value: unknown, name: string, required: boolean): string {
+  if (!required && (value === "" || value === undefined)) return "";
+  const raw = text(value, name, 1000);
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new SettingsValidationError(`${name} must be a valid URL.`);
+  }
+  if (!["http:", "https:"].includes(url.protocol)) {
+    throw new SettingsValidationError(`${name} must use HTTP or HTTPS.`);
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new SettingsValidationError(`${name} cannot contain credentials, a query, or a fragment.`);
+  }
+  return raw.replace(/\/+$/, "");
+}
+
+export function validateSettings(input: unknown): Settings {
+  const root = object(input, "settings");
+  const rawServer = object(root.server, "server");
+  const host = text(rawServer.host, "server.host", 255);
+  const proxyApiKey = typeof rawServer.proxyApiKey === "string" ? rawServer.proxyApiKey : "";
+  const isLoopback = ["127.0.0.1", "localhost", "::1"].includes(host);
+  if (!isLoopback && !proxyApiKey) {
+    throw new SettingsValidationError("A proxy API key is required when listening on a non-loopback host.");
+  }
+
+  const rawProviders = object(root.providers, "providers");
+  const providers: Record<string, ProviderSettings> = {};
+  for (const [name, value] of Object.entries(rawProviders)) {
+    text(name, "provider name", 80);
+    const provider = object(value, `providers.${name}`);
+    const enabled = boolean(provider.enabled, `providers.${name}.enabled`);
+    const authHeader = provider.authHeader;
+    if (authHeader !== "Bearer" && authHeader !== "None") {
+      throw new SettingsValidationError(`providers.${name}.authHeader must be Bearer or None.`);
+    }
+    if (typeof provider.apiKey !== "string") {
+      throw new SettingsValidationError(`providers.${name}.apiKey must be a string.`);
+    }
+    if (provider.apiKeys !== undefined && !Array.isArray(provider.apiKeys)) {
+      throw new SettingsValidationError(`providers.${name}.apiKeys must be an array.`);
+    }
+    const apiKeys = (provider.apiKeys as unknown[] | undefined || [])
+      .map((key, index) => text(key, `providers.${name}.apiKeys[${index}]`, 4000));
+    const apiKey = provider.apiKey ? text(provider.apiKey, `providers.${name}.apiKey`, 4000) : "";
+    if (apiKey && !apiKeys.includes(apiKey)) apiKeys.unshift(apiKey);
+    if (new Set(apiKeys).size > 32) {
+      throw new SettingsValidationError(`Provider ${name} cannot have more than 32 API keys.`);
+    }
+    const accountId = provider.accountId === undefined ? undefined : String(provider.accountId).trim();
+    const fixedModel = provider.fixedModel === undefined ? undefined : text(provider.fixedModel, `providers.${name}.fixedModel`, 300);
+    const title = optionalText(provider.title, `providers.${name}.title`, 100);
+    const description = optionalText(provider.description, `providers.${name}.description`, 1000);
+    const visibility = provider.visibility;
+    if (visibility !== undefined && visibility !== "private" && visibility !== "public") {
+      throw new SettingsValidationError(`providers.${name}.visibility must be private or public.`);
+    }
+    const upstreamApi = provider.upstreamApi;
+    if (upstreamApi !== undefined && upstreamApi !== "chat/completions" && upstreamApi !== "responses" && upstreamApi !== "anthropic") {
+      throw new SettingsValidationError(`providers.${name}.upstreamApi must be chat/completions, responses, or anthropic.`);
+    }
+    const chatViaResponses = provider.chatViaResponses;
+    if (chatViaResponses !== undefined && typeof chatViaResponses !== "boolean") {
+      throw new SettingsValidationError(`providers.${name}.chatViaResponses must be true or false.`);
+    }
+    if (chatViaResponses === true && upstreamApi !== "responses") {
+      throw new SettingsValidationError(`providers.${name}.chatViaResponses requires upstreamApi to be responses.`);
+    }
+    providers[name] = {
+      enabled,
+      baseUrl: validateBaseUrl(provider.baseUrl, `providers.${name}.baseUrl`, name !== "cloudflare"),
+      apiKey: apiKeys[0] || "",
+      apiKeys: [...new Set(apiKeys)],
+      authHeader,
+      ...(accountId === undefined ? {} : { accountId }),
+      ...(fixedModel === undefined ? {} : { fixedModel }),
+      ...(title === undefined ? {} : { title }),
+      ...(description === undefined ? {} : { description }),
+      ...(visibility === undefined ? {} : { visibility }),
+      ...(upstreamApi === undefined ? {} : { upstreamApi }),
+      ...(chatViaResponses === undefined ? {} : { chatViaResponses })
+    };
+  }
+
+  const stealth = providers[POLLINATIONS_STEALTH_PROVIDER];
+  if (stealth) {
+    if (stealth.fixedModel !== POLLINATIONS_STEALTH_MODEL) {
+      throw new SettingsValidationError(
+        `${POLLINATIONS_STEALTH_PROVIDER} is locked to ${POLLINATIONS_STEALTH_MODEL}.`
+      );
+    }
+  }
+
+  const rawModels = object(root.models, "models");
+  const models: Settings["models"] = {};
+  for (const [publicModel, value] of Object.entries(rawModels)) {
+    text(publicModel, "public model name", 300);
+    if (!Array.isArray(value) || value.length === 0) {
+      throw new SettingsValidationError(`models.${publicModel} must contain at least one route.`);
+    }
+    models[publicModel] = value.map((entry, index) => {
+      const route = object(entry, `models.${publicModel}[${index}]`);
+      const providerName = text(route.provider, `models.${publicModel}[${index}].provider`, 80);
+      const provider = providers[providerName];
+      if (!provider) throw new SettingsValidationError(`Unknown provider: ${providerName}.`);
+      const model = text(route.model, `models.${publicModel}[${index}].model`, 300);
+      if (provider.fixedModel && model !== provider.fixedModel) {
+        throw new SettingsValidationError(
+          `${providerName} only allows ${provider.fixedModel}; received ${model}.`
+        );
+      }
+      return { provider: providerName, model, enabled: boolean(route.enabled, `models.${publicModel}[${index}].enabled`) };
+    });
+  }
+
+  const modelCatalogsRaw = root.modelCatalogs === undefined ? {} : object(root.modelCatalogs, "modelCatalogs");
+  const modelCatalogs: Record<string, string[]> = {};
+  for (const [providerName, values] of Object.entries(modelCatalogsRaw)) {
+    if (!providers[providerName] || !Array.isArray(values)) {
+      throw new SettingsValidationError(`modelCatalogs.${providerName} must be an array for a configured provider.`);
+    }
+    modelCatalogs[providerName] = [...new Set(values.map((item, index) => text(item, `modelCatalogs.${providerName}[${index}]`, 300)))];
+  }
+
+  const availabilityRaw = root.modelAvailability === undefined ? {} : object(root.modelAvailability, "modelAvailability");
+  const modelAvailability: Record<string, Record<string, boolean>> = {};
+  for (const [providerName, values] of Object.entries(availabilityRaw)) {
+    if (!providers[providerName]) throw new SettingsValidationError(`Unknown model availability provider: ${providerName}.`);
+    const perModel = object(values, `modelAvailability.${providerName}`);
+    modelAvailability[providerName] = Object.fromEntries(
+      Object.entries(perModel).map(([modelName, enabled]) => [
+        text(modelName, "provider model name", 300),
+        boolean(enabled, `modelAvailability.${providerName}.${modelName}`)
+      ])
+    );
+  }
+
+  return {
+    server: {
+      host,
+      port: numberInRange(rawServer.port, "server.port", 1, 65535),
+      proxyApiKey,
+      timeoutMs: numberInRange(rawServer.timeoutMs, "server.timeoutMs", 1000, 600_000)
+    },
+    providers,
+    models,
+    modelCatalogs,
+    modelAvailability
+  };
+}
+
+/** Apply draft edits without changing saved settings. Indices refer to the original saved pool. */
+export function applyProviderUpdate(current: ProviderSettings, input: unknown, name: string): ProviderSettings {
+  const changes = object(input, `providers.${name}`);
+  const { apiKey, apiKeyChanges, apiKeys, ...safeChanges } = changes;
+  if (apiKeys !== undefined) {
+    throw new SettingsValidationError(`Use apiKeyChanges to edit providers.${name} keys.`);
+  }
+  let keys = [...(current.apiKeys?.length ? current.apiKeys : current.apiKey ? [current.apiKey] : [])];
+  if (apiKey !== undefined) {
+    if (apiKey !== null && typeof apiKey !== "string") {
+      throw new SettingsValidationError(`providers.${name}.apiKey must be a string or null.`);
+    }
+    keys = apiKey === null || apiKey === "" ? [] : [text(apiKey, `providers.${name}.apiKey`, 4000)];
+  }
+  if (apiKeyChanges !== undefined) {
+    if (apiKey !== undefined) throw new SettingsValidationError("Use either apiKey or apiKeyChanges, not both.");
+    const edits = object(apiKeyChanges, `providers.${name}.apiKeyChanges`);
+    if (Object.keys(edits).some((key) => !["add", "replace", "remove"].includes(key))) {
+      throw new SettingsValidationError(`Unknown API key edit for provider ${name}.`);
+    }
+    const originalLength = keys.length;
+    const index = (value: unknown): number => numberInRange(value, `API key index for provider ${name}`, 0, originalLength - 1);
+    const removals = new Set<number>();
+    if (edits.remove !== undefined) {
+      if (!Array.isArray(edits.remove)) throw new SettingsValidationError("apiKeyChanges.remove must be an array.");
+      for (const value of edits.remove) removals.add(index(value));
+    }
+    if (edits.replace !== undefined) {
+      for (const [rawIndex, value] of Object.entries(object(edits.replace, "apiKeyChanges.replace"))) {
+        if (!/^(0|[1-9]\d*)$/.test(rawIndex)) throw new SettingsValidationError(`Invalid API key index for provider ${name}.`);
+        keys[index(Number(rawIndex))] = text(value, `providers.${name}.apiKeyChanges.replace.${rawIndex}`, 4000);
+      }
+    }
+    keys = keys.filter((_, keyIndex) => !removals.has(keyIndex));
+    if (edits.add !== undefined) {
+      if (!Array.isArray(edits.add)) throw new SettingsValidationError("apiKeyChanges.add must be an array.");
+      keys.push(...edits.add.map((value, keyIndex) => text(value, `providers.${name}.apiKeyChanges.add.${keyIndex}`, 4000)));
+    }
+  }
+  keys = [...new Set(keys)];
+  if (keys.length > 32) throw new SettingsValidationError(`Provider ${name} cannot have more than 32 API keys.`);
+  const next = { ...current, ...safeChanges, apiKey: keys[0] || "", apiKeys: keys } as ProviderSettings;
+  if (safeChanges.upstreamApi === null) delete next.upstreamApi;
+  return next;
+}
+
+function migrateSettings(raw: unknown): unknown {
+  const root = object(raw, "settings");
+  const providers = object(root.providers || {}, "providers");
+  const migratedProviders = { ...providers };
+  for (const [name, value] of Object.entries(providers)) {
+    const provider = { ...object(value, `providers.${name}`) };
+    if (name === POLLINATIONS_STEALTH_PROVIDER && !provider.fixedModel) {
+      provider.fixedModel = POLLINATIONS_STEALTH_MODEL;
+    }
+    delete provider.model;
+    migratedProviders[name] = provider;
+  }
+  return { ...root, providers: migratedProviders };
+}
+
+export async function loadSettings(): Promise<Settings> {
+  let raw: string;
+  try {
+    raw = await readFile(settingsPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const initial = structuredClone(DEFAULT_SETTINGS);
+    await writeSettings(initial);
+    return initial;
+  }
+  return validateSettings(migrateSettings(JSON.parse(raw)));
+}
+
+async function writeSettings(settings: Settings, filePath = settingsPath): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true });
+  const temporary = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await writeFile(temporary, `${JSON.stringify(settings, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    await rename(temporary, filePath);
+  } finally {
+    await rm(temporary, { force: true }).catch(() => undefined);
+  }
+}
+
+export class SettingsStore {
+  private settings: Settings;
+  private revision = 1;
+  private saveQueue: Promise<unknown> = Promise.resolve();
+
+  constructor(settings: Settings, private readonly filePath = settingsPath) {
+    this.settings = validateSettings(settings);
+  }
+
+  get(): Settings {
+    return structuredClone(this.settings);
+  }
+
+  getPublic(): PublicSettings {
+    const settings = this.get();
+    const { proxyApiKey, ...server } = settings.server;
+    const providers = Object.fromEntries(
+      Object.entries(settings.providers).map(([name, provider]) => {
+        const { apiKey, apiKeys, ...safeProvider } = provider;
+        const pool = apiKeys?.length || (apiKey ? 1 : 0);
+        return [name, { ...safeProvider, hasApiKey: pool > 0, apiKeyCount: pool }];
+      })
+    );
+    return {
+      revision: this.revision,
+      server: { ...server, hasProxyApiKey: Boolean(proxyApiKey) },
+      providers,
+      models: settings.models,
+      modelCatalogs: settings.modelCatalogs || {},
+      modelAvailability: settings.modelAvailability || {}
+    };
+  }
+
+  async update(update: SettingsUpdate): Promise<PublicSettings> {
+    const operation = this.saveQueue.then(async () => {
+      if (update.revision !== undefined && update.revision !== this.revision) {
+        const error = new SettingsValidationError("Settings changed in another tab. Reload before saving.");
+        error.statusCode = 409;
+        throw error;
+      }
+      const next = this.get();
+      if (update.server) {
+        const { proxyApiKey, ...server } = update.server;
+        Object.assign(next.server, server);
+        if (proxyApiKey !== undefined) next.server.proxyApiKey = proxyApiKey || "";
+      }
+      const removals = new Set<string>();
+      if (update.removeProviders !== undefined) {
+        if (!Array.isArray(update.removeProviders)) {
+          throw new SettingsValidationError("removeProviders must be an array of provider IDs.");
+        }
+        for (const name of update.removeProviders) {
+          if (typeof name !== "string" || !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(name)
+            || ["constructor", "prototype", "__proto__"].includes(name) || !Object.hasOwn(next.providers, name)) {
+            throw new SettingsValidationError("removeProviders must contain valid configured provider IDs.");
+          }
+          if (update.providers && Object.hasOwn(update.providers, name)) {
+            throw new SettingsValidationError(`Cannot update and remove provider ${name} in the same request.`);
+          }
+          removals.add(name);
+        }
+      }
+      if (update.providers) {
+        for (const [name, changes] of Object.entries(object(update.providers, "providers"))) {
+          if (!/^[a-z0-9][a-z0-9_-]{0,79}$/.test(name) || ["constructor", "prototype", "__proto__"].includes(name)) {
+            throw new SettingsValidationError("Provider IDs must use lowercase letters, numbers, hyphens or underscores.");
+          }
+          const current = Object.hasOwn(next.providers, name) ? next.providers[name] : {
+            enabled: false, baseUrl: "", apiKey: "", apiKeys: [], authHeader: "Bearer" as const
+          };
+          next.providers[name] = applyProviderUpdate(current, changes, name);
+        }
+      }
+      if (update.models) next.models = structuredClone(update.models);
+      const rawUpdate = update as SettingsUpdate & {
+        modelCatalogs?: Settings["modelCatalogs"];
+        modelAvailability?: Settings["modelAvailability"];
+      };
+      if (rawUpdate.modelCatalogs) next.modelCatalogs = structuredClone(rawUpdate.modelCatalogs);
+      if (rawUpdate.modelAvailability) next.modelAvailability = structuredClone(rawUpdate.modelAvailability);
+      for (const name of removals) {
+        delete next.providers[name];
+        delete next.modelCatalogs?.[name];
+        delete next.modelAvailability?.[name];
+      }
+      if (removals.size) {
+        next.models = Object.fromEntries(Object.entries(next.models).flatMap(([name, routes]) => {
+          if (!Array.isArray(routes)) throw new SettingsValidationError(`models.${name} must be an array.`);
+          const remaining = routes.filter((route) => !removals.has(object(route, `models.${name} route`).provider as string));
+          return remaining.length ? [[name, remaining]] : [];
+        }));
+      }
+      next.providers = Object.fromEntries(
+        Object.entries(next.providers).map(([name, provider]) => {
+          if (name === POLLINATIONS_STEALTH_PROVIDER) provider.fixedModel = POLLINATIONS_STEALTH_MODEL;
+          return [name, provider];
+        })
+      );
+      const validated = validateSettings(next);
+      await writeSettings(validated, this.filePath);
+      this.settings = validated;
+      this.revision += 1;
+      return this.getPublic();
+    });
+    this.saveQueue = operation.catch(() => undefined);
+    return operation;
+  }
+}

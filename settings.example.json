@@ -1,0 +1,47 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "proxyApiKey": "change-me",
+    "timeoutMs": 120000
+  },
+  "providers": {
+    "unorouter": {
+      "enabled": false,
+      "baseUrl": "https://api.unorouter.com/v1",
+      "apiKey": "",
+      "authHeader": "Bearer"
+    },
+    "pollinations": {
+      "enabled": false,
+      "baseUrl": "https://gen.pollinations.ai/v1",
+      "apiKey": "",
+      "authHeader": "Bearer"
+    },
+    "pollinations-stealth": {
+      "enabled": false,
+      "baseUrl": "https://gen.pollinations.ai/v1",
+      "apiKey": "",
+      "authHeader": "Bearer",
+      "fixedModel": "community/uniqueplayer9102/orolo-alpha"
+    },
+    "cohere": {
+      "enabled": false,
+      "baseUrl": "https://api.cohere.ai/compatibility/v1",
+      "apiKey": "",
+      "authHeader": "Bearer"
+    },
+    "cloudflare": {
+      "enabled": false,
+      "baseUrl": "",
+      "apiKey": "",
+      "accountId": "",
+      "authHeader": "Bearer"
+    }
+  },
+  "models": {
+    "community/uniqueplayer9102/orolo-alpha": [
+      { "provider": "pollinations-stealth", "model": "community/uniqueplayer9102/orolo-alpha", "enabled": true }
+    ]
+  }
+}

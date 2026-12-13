@@ -1,0 +1,25 @@
+node_modules/
+dist/
+dist.zip
+*.zip
+
+# Local secrets and deployment configuration
+settings.json
+tls.json
+.env
+.env.*
+certs/
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Logs, caches and editor/OS files
+*.log
+coverage/
+.nyc_output/
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

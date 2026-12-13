@@ -1,0 +1,26 @@
+{
+  "name": "relay-ai-proxy",
+  "version": "2.0.0",
+  "description": "A local OpenAI-compatible Node.js gateway with model-aware failover and an admin dashboard",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "npm run build && tsx watch src/server.ts",
+    "build": "tsc && node scripts/copy-assets.mjs",
+    "start": "node dist/server.js",
+    "key:generate": "node scripts/generate-proxy-key.mjs",
+    "check": "node --check src/admin.js && tsc --noEmit",
+    "test": "tsx --test test/proxy.test.ts"
+  },
+  "dependencies": {
+    "fastify": "^5.3.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.21",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3"
+  }
+}

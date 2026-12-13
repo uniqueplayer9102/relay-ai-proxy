@@ -1,0 +1,5 @@
+{
+  "enabled": true,
+  "certFile": "certs/fullchain.pem",
+  "keyFile": "certs/privkey.pem"
+}

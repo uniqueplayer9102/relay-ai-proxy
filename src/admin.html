@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Relay · AI Proxy</title>
+  <link rel="stylesheet" href="/admin/admin.css">
+  <script src="/admin/admin.js" defer></script>
+</head>
+<body>
+  <section id="login-view" class="login-view">
+    <div class="login-glow"></div>
+    <form id="login-form" class="login-card">
+      <div class="brand brand-large"><span class="brand-mark">R</span><span>relay<span class="brand-dot">.</span></span></div>
+      <div class="eyebrow">LOCAL AI GATEWAY</div>
+      <h1>Welcome back.</h1>
+      <p class="muted">Enter your proxy API key to manage providers and model routes.</p>
+      <label class="field"><span>Proxy API key</span><input id="login-key" type="password" autocomplete="current-password" placeholder="Your proxy key" required autofocus></label>
+      <p id="login-error" class="form-error" role="alert"></p>
+      <button class="button primary full" type="submit">Open dashboard <span aria-hidden="true">→</span></button>
+      <p class="fine-print">Stored only in this browser tab. Provider keys never leave the proxy when loading settings.</p>
+    </form>
+  </section>
+
+  <div id="dashboard" class="dashboard" hidden>
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark">R</span><span>relay<span class="brand-dot">.</span></span><span class="local-badge">LOCAL</span></div>
+      <nav class="navigation" aria-label="Dashboard">
+        <button class="nav-item active" data-view-target="overview"><span class="nav-icon">⌂</span>Overview</button>
+        <button class="nav-item" data-view-target="providers"><span class="nav-icon">◇</span>Providers</button>
+        <button class="nav-item" data-view-target="models"><span class="nav-icon">▱</span>Models</button>
+        <button class="nav-item" data-view-target="settings"><span class="nav-icon">⚙</span>Settings</button>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="runtime"><span class="status-dot online"></span><div><strong>Node.js proxy</strong><span id="runtime-status">Running locally</span></div></div>
+        <button id="logout" class="text-button">Lock dashboard</button>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div><p class="eyebrow" id="page-eyebrow">WORKSPACE</p><h1 id="page-title">Overview</h1><p id="page-description" class="page-description">Everything you need to run your AI gateway.</p></div>
+        <div class="topbar-actions"><span id="dirty-indicator" class="save-state">All changes saved</span><button id="save-settings" class="button primary" type="button">Save changes</button></div>
+      </header>
+
+      <main class="content">
+        <section id="view-overview" class="view">
+          <div class="hero">
+            <div><span class="hero-kicker"><span class="status-dot online"></span> GATEWAY READY</span><h2>Your AI providers.<br><span>One front door.</span></h2><p>Route OpenAI-compatible requests through your providers, with automatic fallback when something goes wrong.</p><button class="button secondary" data-view-target="models">Configure a model <span>→</span></button></div>
+            <div class="hero-orbit" aria-hidden="true"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="orbit-core">R</div><span class="orbit-node node-one"></span><span class="orbit-node node-two"></span><span class="orbit-node node-three"></span></div>
+          </div>
+          <div class="stats-grid">
+            <article class="stat-card"><span class="stat-label">PUBLIC MODELS</span><strong id="stat-models">0</strong><span>available through your proxy</span></article>
+            <article class="stat-card"><span class="stat-label">ACTIVE PROVIDERS</span><strong id="stat-providers">0</strong><span id="stat-provider-caption">ready to receive requests</span></article>
+            <article class="stat-card"><span class="stat-label">FALLBACK ROUTES</span><strong id="stat-routes">0</strong><span>across all public models</span></article>
+          </div>
+          <div class="overview-grid">
+            <article class="panel"><div class="panel-heading"><div><h3>Quick start</h3><p>Connect any OpenAI-compatible client.</p></div><span class="step-badge">01</span></div>
+              <ol class="setup-steps"><li><span>1</span><div><strong>Add a provider key</strong><p>Choose a provider, paste its key, and test the connection.</p></div></li><li><span>2</span><div><strong>Create a public model</strong><p>Add one or more upstream routes in fallback order.</p></div></li><li><span>3</span><div><strong>Point your client here</strong><p>Use your proxy key as the OpenAI API key.</p></div></li></ol>
+              <label class="field"><span>Base URL</span><div class="copy-field"><input id="base-url" readonly><button class="button icon-button" data-copy="base-url" title="Copy base URL">Copy</button></div></label>
+            </article>
+            <article class="panel"><div class="panel-heading"><div><h3>Provider health</h3><p>Latest connection test results.</p></div><button class="text-button" data-view-target="providers">Manage →</button></div><div id="overview-providers" class="health-list"></div></article>
+          </div>
+        </section>
+
+        <section id="view-providers" class="view" hidden>
+          <div class="section-intro"><div><h2>Provider connections</h2><p>Enable providers and securely store their API keys. Test before saving, if you like.</p></div><button id="add-provider" class="button primary">+ Add provider</button></div>
+          <form id="add-provider-form" class="panel" hidden>
+            <h3>New OpenAI-compatible provider</h3>
+            <div class="form-grid two"><label class="field"><span>Provider ID</span><input id="provider-id" required pattern="[a-z0-9][a-z0-9_-]{0,79}" maxlength="80" placeholder="my-provider"><small>Unique lowercase ID, used in routes and catalog tabs.</small></label><label class="field"><span>Base URL</span><input id="provider-url" type="url" required placeholder="https://api.example.com/v1"></label></div>
+            <label class="field"><span>Title</span><input id="provider-title" placeholder="My provider" maxlength="120"></label>
+            <label class="field"><span>Description · optional</span><textarea id="provider-description" rows="3" maxlength="2000" placeholder="What this provider is useful for"></textarea></label>
+            <div class="form-grid two"><label class="field"><span>Visibility</span><select id="provider-visibility"><option value="public">Public · listed for authenticated clients</option><option value="private">Private · hidden from model lists</option></select></label><label class="field"><span>Upstream API</span><select id="provider-upstream"><option value="">Any compatible endpoint</option><option value="chat/completions">Chat Completions</option><option value="responses">Responses</option><option value="anthropic">Anthropic Messages · translated</option></select></label></div>
+            <label class="toggle-row"><span>Accept Chat Completions · translate to Responses</span><input id="provider-chat-translation" type="checkbox"></label>
+            <p class="fine-print">Visibility does not remove authentication. Private models can still be called by name with your proxy key.</p>
+            <label class="field"><span>Authentication</span><select id="provider-auth"><option value="Bearer">Bearer token</option><option value="None">No authentication</option></select></label>
+            <button class="button primary" type="submit">Add to workspace</button> <button id="cancel-provider" class="button ghost" type="button">Cancel</button>
+            <p class="fine-print">Add API keys in its card, then save before testing or fetching models.</p>
+          </form>
+          <div class="info-banner"><span>i</span><p>Key fields are replace-only. A saved key is never sent back to your browser. Leave the field blank to keep it.</p></div>
+          <div id="providers-list" class="provider-grid"></div>
+        </section>
+
+        <section id="view-models" class="view" hidden>
+          <div class="section-intro"><div><h2>Model routes</h2><p>Choose the model name your clients see, then add upstream providers in priority order.</p></div><button id="add-model" class="button primary">+ Add model</button></div>
+          <div class="info-banner"><span>i</span><p>The first enabled route is tried first. Authentication, rate-limit, unavailable-model, timeout, and server failures move to the next route.</p></div>
+          <article class="panel catalog-panel">
+            <div class="panel-heading"><div><h3>Provider model catalog</h3><p>Browse upstream models and choose which ones can be routed.</p></div></div>
+            <div id="catalog-tabs" class="catalog-tabs" role="tablist" aria-label="Provider catalogs"></div>
+            <div class="catalog-toolbar"><input id="catalog-search" type="search" placeholder="Search provider models…" aria-label="Search models"><button id="refresh-catalog" class="button secondary small">Fetch models</button><button id="add-model-id" class="button primary small">+ Add model ID</button><button class="button ghost small" data-bulk-models="true">Enable all</button><button class="button ghost small" data-bulk-models="false">Disable all</button></div>
+            <div class="catalog-global"><span>Across all providers:</span><button class="text-button" data-global-models="true">Enable every known model</button><button class="text-button" data-global-models="false">Disable every known model</button></div>
+            <form id="add-model-id-form" class="panel" hidden>
+              <h3>Add a provider model manually</h3>
+              <label class="field"><span>Provider</span><select id="manual-model-provider" required></select></label>
+              <label class="field"><span>Provider model ID</span><input id="manual-model-id" required maxlength="300" spellcheck="false" placeholder="gemini-3.2-2-2-2-2"></label>
+              <label class="field"><span>Public model ID · optional</span><input id="manual-public-id" maxlength="300" spellcheck="false" placeholder="Leave blank to use the provider model ID"><small>Clients request this name; the provider still receives its original ID.</small></label>
+              <label class="toggle-row"><span>Enable model</span><input id="manual-model-enabled" type="checkbox" checked></label>
+              <button class="button primary small" type="submit">Add model</button> <button id="cancel-model-id" class="button ghost small" type="button">Cancel</button>
+              <p class="fine-print">An existing public ID gains this provider as a fallback. Save changes to apply.</p>
+            </form>
+            <p id="catalog-summary" class="catalog-summary"></p>
+            <div id="provider-model-catalog" class="provider-model-catalog"></div>
+          </article>
+          <div class="section-intro"><div><h3>Public model aliases & fallbacks</h3><p>Use “Add route” in the catalog to expose an upstream model to clients.</p></div></div>
+          <div id="models-list" class="models-list"></div>
+        </section>
+
+        <section id="view-settings" class="view" hidden>
+          <div class="section-intro"><div><h2>Proxy settings</h2><p>Manage local networking, request limits, and dashboard access.</p></div></div>
+          <article class="panel settings-panel"><div class="panel-heading"><div><h3>Server</h3><p>Most changes apply immediately. Host and port changes require a restart.</p></div></div>
+            <div class="form-grid two"><label class="field"><span>Host</span><input id="server-host" data-server="host" autocomplete="off"><small>Use 127.0.0.1 for local-only access.</small></label><label class="field"><span>Port</span><input id="server-port" data-server="port" type="number" min="1" max="65535"></label></div>
+            <label class="field"><span>Upstream timeout per attempt (milliseconds)</span><input id="server-timeout" data-server="timeoutMs" type="number" min="1000" max="600000" step="1000"><small>Each fallback route gets its own timeout. Client disconnects cancel upstream requests.</small></label>
+          </article>
+          <article class="panel settings-panel"><div class="panel-heading"><div><h3>Dashboard & API access</h3><p>This key protects both the admin API and OpenAI-compatible endpoints.</p></div></div>
+            <button id="generate-proxy-key" class="button secondary small" type="button">Generate one sk- key</button>
+            <p class="muted">One proxy key grants access to all enabled models. Generating a replacement invalidates the old key after saving.</p>
+            <label class="field"><span>New proxy API key</span><input id="new-proxy-key" type="password" autocomplete="new-password" placeholder="Leave blank to keep the current key"><small id="proxy-key-status"></small></label>
+            <div class="security-note"><strong>Keep it private.</strong> Use a long random key if exposing this server beyond localhost. The server rejects an empty key on non-loopback hosts.</div>
+          </article>
+        </section>
+      </main>
+    </div>
+  </div>
+  <div id="model-catalogs" hidden></div>
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+</body>
+</html>
