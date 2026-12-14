@@ -112,8 +112,8 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     return proxy.forward(endpoint, request, reply);
   };
 
-  // /paid/v1 is an alias for the same OpenAI-compatible surface as /v1.
-  for (const prefix of ["/v1", "/paid/v1"]) {
+  // /paid/v1 and /open/v1 are aliases for the same OpenAI-compatible surface as /v1.
+  for (const prefix of ["/v1", "/paid/v1", "/open/v1"]) {
     app.get(prefix, async () => ({
       object: "api",
       version: "v1",
@@ -277,7 +277,7 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
   });
 
   app.setNotFoundHandler((request, reply) => {
-    if (request.raw.url?.startsWith("/v1/") || request.raw.url?.startsWith("/paid/v1/")) {
+    if (request.raw.url?.startsWith("/v1/") || request.raw.url?.startsWith("/paid/v1/") || request.raw.url?.startsWith("/open/v1/")) {
       return reply.code(404).send(openAiError("Unknown OpenAI-compatible endpoint.", "invalid_request_error", "not_found"));
     }
     return reply.code(404).send({ error: { message: "Not found.", type: "not_found" } });

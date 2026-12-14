@@ -258,6 +258,73 @@ test("chat requests fail over in route order and translate model names", async (
   await app.close();
 });
 
+test("transient upstream failures retry up to three times", async () => {
+  for (const status of [408, 429, 503]) {
+    const settings = configuration();
+    settings.models.demo = [settings.models.demo[0]];
+    let calls = 0;
+    const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+      calls += 1;
+      return new Response("{}", { status: calls < 3 ? status : 200 });
+    } });
+    try {
+      const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+      assert.equal(response.statusCode, 200);
+      assert.equal(calls, 3);
+    } finally { await app.close(); }
+  }
+});
+
+test("provider timeouts retry and can recover", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.server.timeoutMs = 1000;
+  let calls = 0;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async (_input, init) => {
+    calls += 1;
+    if (calls > 1) return new Response("{}", { status: 200 });
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+    });
+  } });
+  try {
+    const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+    assert.equal(response.statusCode, 200);
+    assert.equal(calls, 2);
+  } finally { await app.close(); }
+});
+
+test("network retries stop after three attempts", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  let calls = 0;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+    calls += 1;
+    throw new Error("Connection reset");
+  } });
+  try {
+    const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+    assert.equal(response.statusCode, 502);
+    assert.equal(calls, 3);
+    assert.equal(response.json().error.attempts.length, 3);
+  } finally { await app.close(); }
+});
+
+test("rejected credentials are not retried in later rounds", async () => {
+  const calls: string[] = [];
+  const app = await buildApp(storeFor(), { logger: false, fetchImpl: async (input) => {
+    const url = String(input);
+    calls.push(url);
+    return new Response("{}", { status: url.includes("unorouter") ? 401 : 503 });
+  } });
+  try {
+    const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+    assert.equal(response.statusCode, 502);
+    assert.equal(calls.filter(url => url.includes("unorouter")).length, 1);
+    assert.equal(calls.filter(url => url.includes("pollinations")).length, 3);
+  } finally { await app.close(); }
+});
+
 test("invalid requests do not fan out to fallback providers", async () => {
   let calls = 0;
   const fetchImpl: typeof fetch = async () => {
@@ -760,9 +827,9 @@ test("invalid provider removals and conflicting edits leave all settings and rev
   await app.close();
 });
 
-test("/v1 and /paid/v1 expose the same OpenAI-compatible surface", async () => {
+test("/v1, /paid/v1 and /open/v1 expose the same OpenAI-compatible surface", async () => {
   const app = await buildApp(storeFor(), { logger: false, fetchImpl: async () => new Response("{}", { headers: { "content-type": "application/json" } }) });
-  for (const prefix of ["/v1", "/paid/v1"]) {
+  for (const prefix of ["/v1", "/paid/v1", "/open/v1"]) {
     const root = await app.inject({ method: "GET", url: prefix });
     assert.equal(root.statusCode, 200);
     assert.equal(root.json().basePath, prefix);

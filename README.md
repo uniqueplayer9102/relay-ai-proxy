@@ -25,7 +25,7 @@ OpenAI SDK / client
 
 ## Features
 
-- **OpenAI-compatible surface** at `/v1` and `/paid/v1`: models, chat completions, responses, and embeddings.
+- **OpenAI-compatible surface** at `/v1`, `/paid/v1`, and `/open/v1`: models, chat completions, responses, and embeddings.
 - **Model-aware routing:** a public model name maps to an ordered list of provider/model routes.
 - **Automatic failover:** network errors, timeouts, auth failures, rate limits, unavailable models, and upstream 5xx responses move to another key or provider.
 - **Key leasing:** each in-flight response leases one provider key and releases it when the response finishes, including when a stream closes. Concurrent responses rotate across the least-busy keys instead of waiting.
@@ -140,7 +140,7 @@ Disabling a catalog model blocks every route using that provider/model pair. Ena
 
 ## API endpoints
 
-Both `/v1` and `/paid/v1` expose the same surface:
+`/v1`, `/paid/v1`, and `/open/v1` expose the same surface:
 
 | Method | Path | Description |
 | --- | --- | --- |

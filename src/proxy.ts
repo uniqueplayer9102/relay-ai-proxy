@@ -75,13 +75,16 @@ export class ProxyService {
     }
 
     const failures: AttemptFailure[] = [];
+    // Authentication/model errors may use another key or route, but repeating
+    // the same rejected key during this request cannot repair its credentials.
+    const rejectedKeys = new Map<(typeof candidates)[number], Set<number>>();
     let lastClientError: ClientError | undefined;
 
     for (let round = 0; round < MAX_REQUEST_ATTEMPTS; round += 1) {
     for (const route of candidates) {
       const providerConfig = settings.providers[route.provider];
       const keys = providerKeyPool(providerConfig).map((key, index) => ({ key, index }));
-      const attemptedKeys = new Set<number>();
+      const attemptedKeys = new Set(rejectedKeys.get(route));
 
       while (true) {
         const remainingKeys = keys.filter((entry) => !attemptedKeys.has(entry.index));
@@ -145,6 +148,11 @@ export class ProxyService {
               message
             });
             this.hooks.onAttemptFailure?.(route.provider, upstream.status, message, { model: route.model, path: request.url, requestId: request.id });
+            if ([401, 403, 404, 422].includes(upstream.status)) {
+              const rejected = rejectedKeys.get(route) ?? new Set<number>();
+              rejected.add(lease.index);
+              rejectedKeys.set(route, rejected);
+            }
             if (!retryableStatus(upstream.status)) {
               lastClientError = {
                 status: upstream.status,
@@ -271,6 +279,10 @@ export class ProxyService {
     }
 
     if (lastClientError) break;
+    const hasRetryCandidate = candidates.some((route) =>
+      providerKeyPool(settings.providers[route.provider]).some((_, index) => !rejectedKeys.get(route)?.has(index))
+    );
+    if (!hasRetryCandidate) break;
     if (round < MAX_REQUEST_ATTEMPTS - 1) {
       await new Promise((resolve) => setTimeout(resolve, RETRY_BASE_DELAY_MS * 2 ** round));
       if (request.raw.aborted || reply.raw.destroyed) return undefined;
