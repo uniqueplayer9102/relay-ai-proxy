@@ -13,6 +13,7 @@ const viewMeta = {
   overview: ["WORKSPACE", "Overview", "Everything you need to run your AI gateway."],
   providers: ["CONNECTIONS", "Providers", "Connect your upstream AI services."],
   models: ["ROUTING", "Models", "One public name, multiple resilient routes."],
+  errors: ["OBSERVABILITY", "Errors", "Recent upstream and server failures."],
   settings: ["CONFIGURATION", "Settings", "Control access and server behavior."]
 };
 
@@ -404,8 +405,39 @@ async function testProvider(name, button) {
   }
 }
 
+async function loadErrors() {
+  const list = $("#errors-list");
+  list.innerHTML = `<div class="empty-state">Loading errors…</div>`;
+  try {
+    const result = await api("/admin/errors?limit=200");
+    list.innerHTML = result.data.length ? result.data.map(error => {
+      const status = Number(error.status) || 0;
+      const level = status === 0 || status >= 500 ? "error" : status === 429 ? "warning" : "neutral";
+      return `<article class="error-entry">
+        <span class="error-status ${level}">${status || "ERR"}</span>
+        <div class="error-main"><div class="error-meta"><strong>${escapeHtml(error.provider || "proxy")}</strong>${error.model ? ` · <code>${escapeHtml(error.model)}</code>` : ""}${error.path ? ` · ${escapeHtml(error.path)}` : ""}<time>${escapeHtml(new Date(error.timestamp).toLocaleString())}</time></div><p>${escapeHtml(error.message)}</p>${error.requestId ? `<small>Request ${escapeHtml(error.requestId)}</small>` : ""}</div>
+      </article>`;
+    }).join("") : `<div class="empty-state">No errors logged. That’s a good thing.</div>`;
+  } catch (error) {
+    list.innerHTML = `<div class="empty-state">Could not load errors: ${escapeHtml(error.message)}</div>`;
+  }
+}
+
+$("#refresh-errors").addEventListener("click", loadErrors);
+$("#clear-errors").addEventListener("click", async () => {
+  if (!confirm("Clear errors.log? This cannot be undone.")) return;
+  try {
+    await api("/admin/errors", { method: "DELETE" });
+    toast("Error log cleared.");
+    await loadErrors();
+  } catch (error) {
+    toast(error.message, "error");
+  }
+});
+
 function showView(name) {
   if (!viewMeta[name]) name = "overview";
+  if (name === "errors") void loadErrors();
   $$(".view").forEach(view => { view.hidden = view.id !== `view-${name}`; });
   $$(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.viewTarget === name));
   const [eyebrow, title, description] = viewMeta[name];

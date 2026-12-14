@@ -30,6 +30,7 @@
         <button class="nav-item active" data-view-target="overview"><span class="nav-icon">⌂</span>Overview</button>
         <button class="nav-item" data-view-target="providers"><span class="nav-icon">◇</span>Providers</button>
         <button class="nav-item" data-view-target="models"><span class="nav-icon">▱</span>Models</button>
+        <button class="nav-item" data-view-target="errors"><span class="nav-icon">!</span>Errors</button>
         <button class="nav-item" data-view-target="settings"><span class="nav-icon">⚙</span>Settings</button>
       </nav>
       <div class="sidebar-bottom">
@@ -104,6 +105,12 @@
           </article>
           <div class="section-intro"><div><h3>Public model aliases & fallbacks</h3><p>Use “Add route” in the catalog to expose an upstream model to clients.</p></div></div>
           <div id="models-list" class="models-list"></div>
+        </section>
+
+        <section id="view-errors" class="view" hidden>
+          <div class="section-intro"><div><h2>Errors</h2><p>Recent upstream and server failures from <code>errors.log</code>. Newest first.</p></div><div class="catalog-toolbar"><button id="refresh-errors" class="button secondary small">Refresh</button><button id="clear-errors" class="button danger small">Clear log</button></div></div>
+          <div class="info-banner"><span>i</span><p>Provider errors stay here even after a fallback succeeds. A repeated-failure warning appears after 10 consecutive upstream errors. Saved API keys are never written to this log.</p></div>
+          <div id="errors-list" class="errors-list"></div>
         </section>
 
         <section id="view-settings" class="view" hidden>

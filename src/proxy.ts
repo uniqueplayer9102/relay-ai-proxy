@@ -24,9 +24,12 @@ interface ClientError {
 }
 
 export interface ProxyHooks {
-  onAttemptFailure?: (provider: string, status: number, message: string) => void;
+  onAttemptFailure?: (provider: string, status: number, message: string, details: { model?: string; path?: string; requestId?: string }) => void;
   onAttemptSuccess?: (provider: string) => void;
 }
+
+const MAX_REQUEST_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 200;
 
 export function openAiError(message: string, type: string, code?: string) {
   return { error: { message, type, ...(code ? { code } : {}) } };
@@ -34,10 +37,6 @@ export function openAiError(message: string, type: string, code?: string) {
 
 function isBody(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function warnableStatus(status: number): boolean {
-  return status === 0 || status >= 500 || [401, 403, 408, 429].includes(status);
 }
 
 export class ProxyService {
@@ -78,6 +77,7 @@ export class ProxyService {
     const failures: AttemptFailure[] = [];
     let lastClientError: ClientError | undefined;
 
+    for (let round = 0; round < MAX_REQUEST_ATTEMPTS; round += 1) {
     for (const route of candidates) {
       const providerConfig = settings.providers[route.provider];
       const keys = providerKeyPool(providerConfig).map((key, index) => ({ key, index }));
@@ -144,7 +144,7 @@ export class ProxyService {
               status: upstream.status,
               message
             });
-            if (warnableStatus(upstream.status)) this.hooks.onAttemptFailure?.(route.provider, upstream.status, message);
+            this.hooks.onAttemptFailure?.(route.provider, upstream.status, message, { model: route.model, path: request.url, requestId: request.id });
             if (!retryableStatus(upstream.status)) {
               lastClientError = {
                 status: upstream.status,
@@ -257,7 +257,7 @@ export class ProxyService {
             status: 0,
             message
           });
-          this.hooks.onAttemptFailure?.(route.provider, 0, message);
+          this.hooks.onAttemptFailure?.(route.provider, 0, message, { model: route.model, path: request.url, requestId: request.id });
         } finally {
           if (!handedOff) {
             cleanup();
@@ -268,6 +268,13 @@ export class ProxyService {
 
       // A non-retryable upstream error is returned after every key on this route has been tried.
       if (lastClientError) break;
+    }
+
+    if (lastClientError) break;
+    if (round < MAX_REQUEST_ATTEMPTS - 1) {
+      await new Promise((resolve) => setTimeout(resolve, RETRY_BASE_DELAY_MS * 2 ** round));
+      if (request.raw.aborted || reply.raw.destroyed) return undefined;
+    }
     }
 
     if (lastClientError) {

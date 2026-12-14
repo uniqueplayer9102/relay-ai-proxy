@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { after, before } from "node:test";
 import { buildApp } from "../src/app.js";
 import { DEFAULT_SETTINGS, POLLINATIONS_STEALTH_MODEL, POLLINATIONS_STEALTH_PROVIDER } from "../src/constants.js";
+import { ErrorLog } from "../src/error-log.js";
 import { KeyLeaseManager } from "../src/key-pool.js";
 import { providerBaseUrl } from "../src/providers.js";
 import { SettingsStore, validateSettings } from "../src/settings.js";
@@ -12,7 +13,10 @@ import type { Settings } from "../src/types.js";
 import { loadTlsOptions } from "../src/tls.js";
 
 let temporaryDirectory = "";
-before(async () => { temporaryDirectory = await mkdtemp(join(tmpdir(), "relay-proxy-test-")); });
+before(async () => {
+  temporaryDirectory = await mkdtemp(join(tmpdir(), "relay-proxy-test-"));
+  process.env.AI_PROXY_ERROR_LOG = join(temporaryDirectory, "errors.log");
+});
 after(async () => { await rm(temporaryDirectory, { recursive: true, force: true }); });
 
 function configuration(): Settings {
@@ -409,14 +413,46 @@ test("key leasing never waits when all keys are busy", async () => {
 
 test("repeated upstream failures raise a provider warning", async () => {
   const settings = configuration();
+  settings.models.demo = [{ provider: "unorouter", model: "upstream-one", enabled: true }];
+  settings.providers.unorouter.apiKeys = ["unorouter-secret", ...Array.from({ length: 9 }, (_, index) => `extra-key-${index}`)];
   const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => new Response("upstream unavailable", { status: 500 }) });
-  for (let index = 0; index < 10; index += 1) {
-    const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
-    assert.equal(response.statusCode, 502);
-  }
+  const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(response.statusCode, 502);
   const status = await app.inject({ method: "GET", url: "/admin/status", headers: authorization });
   assert.equal(status.json().unorouter.state, "warning");
-  assert.equal(status.json().unorouter.consecutiveErrors, 10);
+  assert.ok(status.json().unorouter.consecutiveErrors >= 10);
+  await app.close();
+});
+
+test("a failed request round is retried before returning 502", async () => {
+  const settings = configuration();
+  settings.models.demo = [{ provider: "unorouter", model: "upstream-one", enabled: true }];
+  let calls = 0;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+    calls += 1;
+    return calls === 1 ? new Response("temporary", { status: 502 }) : new Response("{}", { status: 200 });
+  } });
+  const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(response.statusCode, 200);
+  assert.equal(calls, 2);
+  await app.close();
+});
+
+test("errors are logged to errors.log, exposed without secrets, and clearable", async () => {
+  const errorLog = new ErrorLog(join(temporaryDirectory, `${crypto.randomUUID()}.log`));
+  const app = await buildApp(storeFor(), { logger: false, errorLog, fetchImpl: async () => new Response("provider rejected the key", { status: 500 }) });
+  const unauthorized = await app.inject({ method: "GET", url: "/admin/errors" });
+  assert.equal(unauthorized.statusCode, 401);
+  await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  const listed = await app.inject({ method: "GET", url: "/admin/errors?limit=20", headers: authorization });
+  assert.equal(listed.statusCode, 200);
+  assert.ok(listed.json().data.length > 0);
+  assert.equal(listed.json().data[0].status, 500);
+  assert.equal(listed.body.includes("unorouter-secret"), false);
+  assert.equal(listed.body.includes("pollinations-secret"), false);
+  const cleared = await app.inject({ method: "DELETE", url: "/admin/errors", headers: authorization });
+  assert.equal(cleared.statusCode, 200);
+  assert.deepEqual((await app.inject({ method: "GET", url: "/admin/errors", headers: authorization })).json().data, []);
   await app.close();
 });
 

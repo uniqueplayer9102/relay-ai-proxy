@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import { ErrorLog } from "./error-log.js";
 import { maskSecrets, providerBaseUrl, providerHeaders, providerKeyPool, routeListed, upstreamErrorMessage } from "./providers.js";
 import { openAiError, ProxyService, type FetchImplementation, type ProxyEndpoint } from "./proxy.js";
 import { applyProviderUpdate, SettingsStore, SettingsValidationError, validateSettings } from "./settings.js";
@@ -25,6 +26,7 @@ export interface AppOptions {
   logger?: boolean;
   fetchImpl?: FetchImplementation;
   tls?: SecureContextOptions;
+  errorLog?: ErrorLog;
 }
 
 function tokenMatches(supplied: string | undefined, expected: string): boolean {
@@ -43,9 +45,12 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     ? Fastify({ logger: options.logger ?? true, bodyLimit: 10 * 1024 * 1024, https: options.tls }) as unknown as FastifyInstance
     : Fastify({ logger: options.logger ?? true, bodyLimit: 10 * 1024 * 1024 });
   const fetchImpl = options.fetchImpl || fetch;
+  const errorLog = options.errorLog ?? new ErrorLog();
   const health = new Map<string, ProviderHealth>();
   const proxy = new ProxyService(store, fetchImpl, {
-    onAttemptFailure: (provider, _status, message) => {
+    onAttemptFailure: (provider, status, message, details) => {
+      void errorLog.append({ status, provider, message, ...details });
+      if (!(status === 0 || status >= 500 || [401, 403, 408, 429].includes(status))) return;
       const current = health.get(provider);
       const consecutiveErrors = (current?.consecutiveErrors ?? 0) + 1;
       health.set(provider, {
@@ -165,6 +170,18 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     );
   });
 
+  app.get<{ Querystring: { limit?: string } }>("/admin/errors", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    const limit = Number(request.query.limit ?? 200);
+    return { object: "list", data: await errorLog.read(Number.isFinite(limit) ? limit : 200) };
+  });
+
+  app.delete("/admin/errors", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    await errorLog.clear();
+    return { ok: true };
+  });
+
   app.post<{ Params: { provider: string } }>("/admin/providers/:provider/test", async (request, reply) => {
     if (!authorize(request, reply)) return reply;
     const name = request.params.provider;
@@ -247,7 +264,10 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     const rawStatusCode = (error as { statusCode?: unknown }).statusCode;
     const statusCode = typeof rawStatusCode === "number" && rawStatusCode >= 400 && rawStatusCode < 500 ? rawStatusCode : 500;
     const clientMessage = error instanceof Error ? error.message : "Invalid request.";
-    if (statusCode === 500) request.log.error(error);
+    if (statusCode === 500) {
+      request.log.error(error);
+      void errorLog.append({ status: statusCode, path: request.url, requestId: request.id, message: clientMessage });
+    }
     return reply.code(statusCode).send({
       error: {
         message: statusCode === 500 ? "Internal proxy error." : clientMessage,

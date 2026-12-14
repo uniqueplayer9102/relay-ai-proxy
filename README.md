@@ -33,7 +33,8 @@ OpenAI SDK / client
 - **Provider adapters:** OpenAI-compatible APIs, native Anthropic Messages translation, Responses-to-Chat translation, and Cloudflare Workers AI.
 - **Streaming:** SSE pass-through, plus SSE translation for Anthropic and Responses-backed chat completions.
 - **Private or public providers:** private models stay callable by name but are hidden from model discovery.
-- **Admin dashboard:** provider health, connection tests, masked key pools, route editing, and safe live settings reloads.
+- **Admin dashboard:** provider health, connection tests, masked key pools, route editing, an error log viewer, and safe live settings reloads.
+- **Bounded request retries:** failed upstream rounds are retried with backoff before the final error is returned.
 - **Optional HTTPS:** built-in TLS from certificate files, or run behind a reverse proxy.
 
 ## Requirements
@@ -105,6 +106,7 @@ Most edits made through the dashboard apply immediately. **Host and port changes
 | `PORT` | Override the listening port |
 | `AI_PROXY_HOST` | Override the listening host |
 | `AI_PROXY_SETTINGS` | Use a different settings file |
+| `AI_PROXY_ERROR_LOG` | Use a different `errors.log` path |
 | `AI_PROXY_TLS_CERT` | HTTPS certificate chain path |
 | `AI_PROXY_TLS_KEY` | HTTPS private-key path |
 
@@ -122,6 +124,10 @@ Shows provider health, configured model counts, active fallback routes, and the 
 - Remove any provider, including the bundled Stealth provider. Its catalog and routes are cleaned up atomically when saved.
 
 **Visibility does not remove authentication.** Private providers are hidden from `/v1/models`, but their models can still be called directly by name with the proxy key.
+
+### Errors
+
+The **Errors** page reads the newest entries from `errors.log`, a JSON-lines file written with restricted permissions. Provider failures are recorded with status, provider, upstream model, request path, request ID, and a masked message. API keys are never written to it. The page supports manual refresh and clearing the log.
 
 ### Models
 
