@@ -7,6 +7,12 @@ export interface KeyLease extends KeyEntry {
   release: () => void;
 }
 
+interface CooldownEntry {
+  until: number;
+  /** Hard cooldowns (server-supplied Retry-After, or 402 quota) are not retried within the same request. */
+  hard: boolean;
+}
+
 /**
  * Assigns one key per response and releases it when the response finishes.
  * Prefers the least-busy key. If every key is busy, it still assigns one
@@ -15,10 +21,13 @@ export interface KeyLease extends KeyEntry {
 export class KeyLeaseManager {
   private readonly inUse = new Map<string, Map<string, number>>();
   private readonly rotation = new Map<string, number>();
-  private readonly cooled = new Map<string, Map<string, number>>();
+  private readonly cooled = new Map<string, Map<string, CooldownEntry>>();
 
-  /** Park a key until now + ms (e.g. allowance exhausted upstream). */
-  cooldown(provider: string, key: string, ms: number): void {
+  /**
+   * Park a key until now + ms (e.g. allowance exhausted upstream).
+   * `hard` marks cooldowns the server explicitly asked for, which retries must respect.
+   */
+  cooldown(provider: string, key: string, ms: number, hard = false): void {
     if (!(ms > 0)) return;
     let entries = this.cooled.get(provider);
     if (!entries) {
@@ -26,7 +35,25 @@ export class KeyLeaseManager {
       this.cooled.set(provider, entries);
     }
     const until = Date.now() + ms;
-    if ((entries.get(key) ?? 0) < until) entries.set(key, until);
+    const existing = entries.get(key);
+    if (!existing || existing.until < until) entries.set(key, { until, hard });
+    else if (hard) existing.hard = true;
+  }
+
+  /** True while this key is parked after a rate-limit or quota response. */
+  isCooled(provider: string, key: string): boolean {
+    return (this.cooled.get(provider)?.get(key)?.until ?? 0) > Date.now();
+  }
+
+  /** True while this key is parked by a server-requested wait (Retry-After or 402 quota). */
+  isHardCooled(provider: string, key: string): boolean {
+    const entry = this.cooled.get(provider)?.get(key);
+    return Boolean(entry && entry.hard && entry.until > Date.now());
+  }
+
+  /** Milliseconds left before this key can be leased normally again; 0 when not cooling. */
+  remainingCooldown(provider: string, key: string): number {
+    return Math.max(0, (this.cooled.get(provider)?.get(key)?.until ?? 0) - Date.now());
   }
 
   /** How many of the given keys are currently parked in cooldown. */
@@ -34,7 +61,7 @@ export class KeyLeaseManager {
     const map = this.cooled.get(provider);
     if (!map?.size) return 0;
     const now = Date.now();
-    return entries.filter((entry) => (map.get(entry.key) ?? 0) > now).length;
+    return entries.filter((entry) => (map.get(entry.key)?.until ?? 0) > now).length;
   }
 
   private counts(provider: string): Map<string, number> {
@@ -52,12 +79,12 @@ export class KeyLeaseManager {
     const counts = this.counts(provider);
     const now = Date.now();
     const cooledMap = this.cooled.get(provider);
-    const uncooled = entries.filter((entry) => (cooledMap?.get(entry.key) ?? 0) <= now);
+    const uncooled = entries.filter((entry) => (cooledMap?.get(entry.key)?.until ?? 0) <= now);
     let pool = uncooled;
     if (!pool.length) {
       // Every key is parked: use the one(s) whose cooldown expires soonest.
-      const soonest = Math.min(...entries.map((entry) => cooledMap?.get(entry.key) ?? 0));
-      pool = entries.filter((entry) => (cooledMap?.get(entry.key) ?? 0) === soonest);
+      const soonest = Math.min(...entries.map((entry) => cooledMap?.get(entry.key)?.until ?? 0));
+      pool = entries.filter((entry) => (cooledMap?.get(entry.key)?.until ?? 0) === soonest);
     }
     const minimum = Math.min(...pool.map((entry) => counts.get(entry.key) ?? 0));
     const leastBusy = pool.filter((entry) => (counts.get(entry.key) ?? 0) === minimum);

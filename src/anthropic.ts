@@ -177,7 +177,14 @@ function usage(response: JsonObject): JsonObject {
   const tokens = object(response.usage) ?? {};
   const prompt = positiveInteger(tokens.input_tokens) ?? 0;
   const completion = positiveInteger(tokens.output_tokens) ?? 0;
-  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion };
+  const cacheRead = positiveInteger(tokens.cache_read_input_tokens) ?? 0;
+  const cacheWrite = positiveInteger(tokens.cache_creation_input_tokens) ?? 0;
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: prompt + completion,
+    ...(cacheRead || cacheWrite ? { prompt_tokens_details: { cached_tokens: cacheRead, cache_creation_tokens: cacheWrite } } : {})
+  };
 }
 
 /** Convert a native Anthropic Messages response into an OpenAI chat completion. */
@@ -226,6 +233,8 @@ export class AnthropicStreamTranslator extends Transform {
   private readonly toolBlocks = new Map<number, number>();
   private promptTokens = 0;
   private completionTokens = 0;
+  private cacheReadTokens = 0;
+  private cacheWriteTokens = 0;
 
   constructor(private readonly publicModel: string, private readonly includeUsage = false, private readonly includeReasoning = true) {
     super();
@@ -246,7 +255,10 @@ export class AnthropicStreamTranslator extends Transform {
     const type = event.type;
     if (type === "message_start") {
       const message = object(event.message) ?? {};
-      this.promptTokens = positiveInteger(object(message.usage)?.input_tokens) ?? 0;
+      const tokens = object(message.usage) ?? {};
+      this.promptTokens = positiveInteger(tokens.input_tokens) ?? 0;
+      this.cacheReadTokens = positiveInteger(tokens.cache_read_input_tokens) ?? 0;
+      this.cacheWriteTokens = positiveInteger(tokens.cache_creation_input_tokens) ?? 0;
       if (!this.started) {
         this.started = true;
         this.chunk({ role: "assistant", content: "" });
@@ -296,7 +308,14 @@ export class AnthropicStreamTranslator extends Transform {
         if (this.includeUsage) {
           const usageChunk = {
             id: this.id, object: "chat.completion.chunk", created: this.created, model: this.publicModel, choices: [],
-            usage: { prompt_tokens: this.promptTokens, completion_tokens: this.completionTokens, total_tokens: this.promptTokens + this.completionTokens }
+            usage: {
+              prompt_tokens: this.promptTokens,
+              completion_tokens: this.completionTokens,
+              total_tokens: this.promptTokens + this.completionTokens,
+              ...(this.cacheReadTokens || this.cacheWriteTokens
+                ? { prompt_tokens_details: { cached_tokens: this.cacheReadTokens, cache_creation_tokens: this.cacheWriteTokens } }
+                : {})
+            }
           };
           this.push(`data: ${JSON.stringify(usageChunk)}\n\n`);
         }

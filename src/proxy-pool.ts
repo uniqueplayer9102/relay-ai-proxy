@@ -7,6 +7,9 @@ import { readFile, writeFile, rename, mkdir, rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { Agent, ProxyAgent, fetch as undiciFetch } from "undici";
 import { settingsPath } from "./settings.js";
+import { normalizeProxy } from "./providers.js";
+
+export { normalizeProxy };
 
 export interface ProxyStatus {
   alive?: boolean;
@@ -51,13 +54,7 @@ const PER_PROXY_DAILY = 10;
 const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 function statePath(): string {
-  return resolve(dirname(settingsPath), "proxies-state.json");
-}
-
-export function normalizeProxy(value: string): string {
-  const trimmed = value.trim();
-  if (/^socks[45]a?:/i.test(trimmed) && !/^socks[45]a?:\/\//i.test(trimmed)) return trimmed.replace(/^socks/i, "socks").replace(":", "://");
-  return /^[a-z0-9+.-]+:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  return resolve(process.env.AI_PROXY_POOL_STATE || resolve(dirname(settingsPath), "proxies-state.json"));
 }
 
 function base58(buffer: Buffer): string {
@@ -253,13 +250,20 @@ function isSocksProxy(proxy: string): boolean {
 
 function call(url: string, proxy: string | undefined, init: RequestInit = {}, timeoutMs = 20_000): Promise<Response> {
   const options: RequestInit & { dispatcher?: unknown } = { ...init, signal: AbortSignal.timeout(timeoutMs) };
+  let dispatcher: { close(): Promise<void> } | undefined;
   if (proxy) {
     const uri = normalizeProxy(proxy);
-    options.dispatcher = isSocksProxy(proxy)
+    dispatcher = isSocksProxy(proxy)
       ? socksDispatcher(new URL(uri))
       : new ProxyAgent({ uri, connect: { timeout: 6_000 } });
+    options.dispatcher = dispatcher;
   }
-  return (proxy ? fetchD(url, options) : fetch(url, options)) as Promise<Response>;
+  const pending = (proxy ? fetchD(url, options) : fetch(url, options)) as Promise<Response>;
+  if (!dispatcher) return pending;
+  // Dispose the per-request agent once the response head arrives so continuous
+  // checking does not leak sockets/agents. Body streams keep their own sockets alive.
+  const closeLater = (): void => { void dispatcher?.close().catch(() => undefined); };
+  return pending.then((response) => { closeLater(); return response; }, (error) => { closeLater(); throw error; });
 }
 
 export async function loadPoolState(): Promise<PoolState> {
@@ -291,32 +295,54 @@ export function savePoolState(state: PoolState): Promise<void> {
   return saveQueue;
 }
 
+let poolChain: Promise<unknown> = Promise.resolve();
+
+/**
+ * Serialize full load → mutate → save sections (check sweep, mint run, auto-mint,
+ * background checker) so one writer never saves a stale snapshot over another's
+ * updates. Keep the critical section as short as practical.
+ */
+export function withPoolLock<T>(task: () => Promise<T>): Promise<T> {
+  const run = poolChain.then(task, task);
+  poolChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 /** Wait for queued proxy-pool writes before a restart or shutdown. */
 export async function flushPoolState(): Promise<void> {
   await saveQueue.catch(() => undefined);
 }
 
 /** Probe each proxy against Hanzo's free nonce endpoint and record liveness + latency. */
-export async function checkProxies(proxies: string[], state: PoolState): Promise<void> {
+export async function checkProxies(
+  proxies: string[],
+  state: PoolState,
+  options: { concurrency?: number; timeoutMs?: number; signal?: AbortSignal; onResult?: (proxy: string, entry: ProxyStatus) => void } = {}
+): Promise<void> {
   const queue = [...proxies];
-  const workers = Array.from({ length: Math.min(60, Math.max(1, queue.length)) }, async () => {
+  const workers = Array.from({ length: Math.min(options.concurrency ?? 60, Math.max(1, queue.length)) }, async () => {
     while (queue.length) {
       const proxy = queue.shift();
-      if (!proxy) return;
+      if (!proxy || options.signal?.aborted) return;
       const started = Date.now();
       const entry = (state.proxies[proxy] ||= {});
       entry.checkedAt = new Date().toISOString();
       try {
-        const response = await call(NONCE_PROBE, proxy, {}, 8_000);
+        const timeoutMs = options.timeoutMs ?? 8_000;
+        const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+        const response = await call(NONCE_PROBE, proxy, { signal }, timeoutMs);
         entry.alive = response.ok;
         entry.latencyMs = Date.now() - started;
         if (response.ok) delete entry.lastError;
         else entry.lastError = `HTTP ${response.status}`;
+        await response.body?.cancel().catch(() => undefined);
       } catch (error) {
+        if (options.signal?.aborted) return;
         entry.alive = false;
         entry.latencyMs = Date.now() - started;
         entry.lastError = describeError(error);
       }
+      options.onResult?.(proxy, entry);
     }
   });
   await Promise.all(workers);
@@ -360,12 +386,14 @@ export async function mintAccount(proxy: string): Promise<{ key?: string; addres
   })).json() as { access_token?: string };
   if (!token.access_token) throw new Error("token exchange failed");
 
-  const created = await (await call(`${API}/account/keys`, proxy, {
+  // The API now lives at https://api.hanzo.ai/v1/account/keys (the old base path returns 404).
+  const createdResponse = await call(`${API}/account/keys`, proxy, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token.access_token}` },
     body: JSON.stringify({ name: "minted", type: "secret" })
-  })).json() as { key?: string; detail?: string; code?: string };
-  if (!created.key) throw new Error(`key: ${created.detail || created.code || "failed"}`);
+  });
+  const created = await createdResponse.json() as { key?: string; detail?: string; code?: string; msg?: string };
+  if (!created.key) throw new Error(`key: ${created.detail || created.code || created.msg || `HTTP ${createdResponse.status}`}`);
   return { key: created.key, address };
 }
 
@@ -428,8 +456,18 @@ export async function refreshKeyStatus(keys: string[], state: PoolState): Promis
   for (const key of keys) {
     const entry = (state.keys[key] ||= {});
     try {
+      // Hanzo's allowance route is `/v1/allowance`; `/allowance` alone answers 404.
       const response = await fetch(`${API}/allowance`, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(10_000) });
-      if (response.status === 401 || response.status === 403) { entry.spent = true; entry.checkedAt = new Date().toISOString(); continue; }
+      // Only 401/403 means the key itself is rejected. A 401 that says the route needs a
+      // different credential (for example "a validated principal is required") is an API
+      // change, not a dead key, so it must not mark the whole pool as spent.
+      if (response.status === 401 || response.status === 403) {
+        const detail = await response.text().catch(() => "");
+        entry.checkedAt = new Date().toISOString();
+        if (/principal is required|sign in to/i.test(detail) || response.status === 403) continue;
+        entry.spent = true;
+        continue;
+      }
       if (!response.ok) continue;
       const usage = await response.json() as { used?: number; limit?: number; spent?: boolean };
       entry.used = usage.used;

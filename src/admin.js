@@ -14,6 +14,7 @@ const viewMeta = {
   providers: ["Providers", "Upstream services, keys and limits."],
   models: ["Models", "Public names and fallback routes."],
   errors: ["Logs", "Recent upstream and server failures."],
+  audit: ["Requests", "Per-request audit trail: route, key, latency, tokens."],
   proxies: ["Proxies", "IPs used to mint provider keys."],
   chats: ["Chats", "Saved prompts and replies relayed by the proxy."],
   settings: ["Settings", "Networking, reasoning, appearance and access."]
@@ -89,14 +90,21 @@ function toast(message, type = "success") {
 
 async function api(path, options = {}) {
   const key = sessionStorage.getItem("relay_proxy_key") || "";
-  const response = await fetch(path, {
-    ...options,
-    headers: {
-      Authorization: `Bearer ${key}`,
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...(options.headers || {})
-    }
-  });
+  let response;
+  try {
+    response = await fetch(path, {
+      ...options,
+      headers: {
+        Authorization: `Bearer ${key}`,
+        ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...(options.headers || {})
+      }
+    });
+  } catch (cause) {
+    const error = new Error("Cannot reach the local proxy server. Check that it is running and reachable.");
+    error.cause = cause;
+    throw error;
+  }
   const text = await response.text();
   let body = {};
   try { body = text ? JSON.parse(text) : {}; } catch { body = { error: { message: text } }; }
@@ -162,20 +170,65 @@ function renderOverview() {
   const enabledProviders = providerEntries.filter(([, provider]) => provider.enabled).length;
   let keys = 0;
   let disabledKeys = 0;
-  for (const [, provider] of providerEntries) {
+  for (const [name, provider] of providerEntries) {
     keys += provider.apiKeyCount || 0;
-    disabledKeys += (provider.keyStates || []).filter(state => state?.disabled).length;
+    const live = health[name]?.disabledKeys;
+    disabledKeys += live && typeof live.count === "number"
+      ? live.count
+      : (provider.keyStates || []).filter(state => state?.disabled).length;
   }
   $("#stat-models").textContent = modelEntries.length;
   $("#stat-providers").textContent = `${enabledProviders}/${providerEntries.length}`;
   $("#stat-routes").textContent = modelEntries.reduce((count, [, routes]) => count + routes.filter(route => route.enabled).length, 0);
   $("#stat-keys").textContent = disabledKeys ? `${keys} / ${disabledKeys} off` : String(keys);
   $("#stat-provider-caption").textContent = `${enabledProviders} of ${providerEntries.length} providers enabled.`;
+  renderDisabledSummary();
   const top = Object.entries(settings.usage?.models || {})
     .sort((a, b) => (b[1].rpd - a[1].rpd) || (b[1].rpm - a[1].rpm) || (b[1].tpd - a[1].tpd))
     .slice(0, 6);
-  const head = '<div class="row-head top-model-grid"><span>Model</span><span class="num">RPM</span><span class="num">RPD</span><span class="num">TPD</span></div>';
-  $("#overview-top-models").innerHTML = head + (top.length ? top.map(([name, usage]) => `<div class="data-row top-model-grid"><span class="strong mono" title="${escapeHtml(name)}">${escapeHtml(name)}</span><span class="num">${number(usage.rpm)}</span><span class="num">${number(usage.rpd)}</span><span class="num">${number(usage.tpd)}</span></div>`).join("") : '<div class="data-empty">No usage yet. Send a request through the proxy.</div>');
+  const head = '<div class="row-head top-model-grid"><span>Model</span><span class="num">RPM</span><span class="num">RPD</span><span class="num">TPD</span><span class="num">Cached</span></div>';
+  $("#overview-top-models").innerHTML = head + (top.length ? top.map(([name, usage]) => {
+    const cache = settings.usage?.cache?.models?.[name] || {};
+    return `<div class="data-row top-model-grid"><span class="strong mono" title="${escapeHtml(name)}">${escapeHtml(name)}</span><span class="num">${number(usage.rpm)}</span><span class="num">${number(usage.rpd)}</span><span class="num">${number(usage.tpd)}</span><span class="num" title="Prompt tokens read from / written to provider cache">${number(cache.cacheRead)} / ${number(cache.cacheWrite)}</span></div>`;
+  }).join("") : '<div class="data-empty">No usage yet. Send a request through the proxy.</div>');
+  renderCacheSummary();
+}
+
+function renderCacheSummary() {
+  const cache = settings.usage?.cache?.providers || {};
+  const read = Object.values(cache).reduce((total, entry) => total + (entry.cacheRead || 0), 0);
+  const write = Object.values(cache).reduce((total, entry) => total + (entry.cacheWrite || 0), 0);
+  const element = $("#overview-cache");
+  if (element) element.textContent = `Prompt cache today: ${read.toLocaleString()} tokens read · ${write.toLocaleString()} tokens written.`;
+}
+
+function disabledKeySummaryByProvider() {
+  return Object.fromEntries(Object.entries(settings.providers).map(([name, provider]) => {
+    const live = health[name]?.disabledKeys;
+    if (live && typeof live.count === "number") {
+      return [name, { disabled: live.count, auto: live.auto || 0, manual: live.manual || 0 }];
+    }
+    const states = provider.keyStates || [];
+    const disabled = states.filter(state => state?.disabled).length;
+    const auto = states.filter(state => state?.disabled && state.source === "auto").length;
+    const manual = disabled - auto;
+    return [name, { disabled, auto, manual }];
+  }).filter(([, summary]) => summary.disabled > 0));
+}
+
+function renderDisabledSummary() {
+  const element = $("#overview-disabled");
+  if (!element) return;
+  const disabled = disabledKeySummaryByProvider();
+  const entries = Object.entries(disabled);
+  if (!entries.length) {
+    element.hidden = true;
+    element.textContent = "";
+    return;
+  }
+  const total = entries.reduce((count, [, summary]) => count + summary.disabled, 0);
+  element.hidden = false;
+  element.textContent = `${total} key${total === 1 ? "" : "s"} disabled right now: ${entries.map(([name, summary]) => `${providerLabel(name)} ${summary.disabled} (${summary.auto} auto, ${summary.manual} manual)`).join(" · ")}.`;
 }
 
 function renderOverviewActivity(conversations) {
@@ -229,15 +282,21 @@ function usageText(usage) {
   return `${usage?.rpm || 0}/min · ${usage?.rpd || 0}/day · ${usage?.tpd || 0} tokens/day`;
 }
 
+function cacheText(cache) {
+  if (!cache || (!cache.cacheRead && !cache.cacheWrite)) return "";
+  return `cache ${cache.cacheRead || 0} read · ${cache.cacheWrite || 0} written`;
+}
+
 function savedKeyRowHtml(index, state = { disabled: false }) {
   const disabled = Boolean(state.disabled);
   const when = state.disabledAt ? new Date(state.disabledAt).toLocaleString() : "";
   const source = state.source === "auto" ? "automatic" : "manual";
+  const cache = cacheText(state.cache);
   return `<div class="key-row ${disabled ? "disabled" : ""}" data-key-index="${index}">
     <span class="key-num">${index + 1}</span>
     <label class="key-replace"><input type="password" data-replace-key autocomplete="new-password" placeholder="Replace key"></label>
     <label class="key-enabled"><input type="checkbox" data-key-enabled ${disabled ? "" : "checked"}> On</label>
-    <span class="key-usage mono">${escapeHtml(usageText(state.usage))}</span>
+    <span class="key-usage mono">${escapeHtml(usageText(state.usage))}${cache ? `<span class="key-cache">${escapeHtml(cache)}</span>` : ""}</span>
     <label class="key-remove"><input type="checkbox" data-remove-key aria-label="Remove key ${index + 1}"> Remove</label>
     ${disabled ? `<span class="key-note">Disabled ${escapeHtml(when)} · ${escapeHtml(source)} · ${escapeHtml(state.reason || "No reason saved.")}</span>` : ""}
     <div class="key-sub">${limitInputsHtml("data-key-limit", state.limits || {})}</div>
@@ -253,6 +312,21 @@ function providerStatus(name, provider) {
   return { dot: "", label: "not tested", pill: "" };
 }
 
+/** Refresh only provider state markup without wiping open editors or unsaved drafts. */
+function refreshProviderStatusCells() {
+  for (const [name, provider] of Object.entries(settings.providers)) {
+    const card = $(`[data-provider-card="${CSS.escape(name)}"]`);
+    if (!card) continue;
+    const status = providerStatus(name, provider);
+    const label = $(".provider-status-cell .status-label", card);
+    if (!label) continue;
+    const info = health[name] || {};
+    const failing = info.failingKeys || 0;
+    label.title = !provider.enabled ? "disabled" : failing ? `${failing} of ${info.keys?.enabled ?? provider.apiKeyCount ?? 0} keys failing. ${info.message || ""}`.trim() : info.message || "not tested";
+    label.innerHTML = `<span class="status-dot ${status.dot}"></span>${status.label}`;
+  }
+}
+
 function providerEndpointLabel(provider) {
   if (provider.baseUrl) {
     try { return new URL(provider.baseUrl).host; } catch { return provider.baseUrl; }
@@ -266,13 +340,18 @@ function renderProviders() {
     const id = safeId(name);
     const status = providerStatus(name, provider);
     const usage = settings.usage?.providers?.[name] || {};
+    const cache = settings.usage?.cache?.providers?.[name] || {};
     const disabledKeys = (provider.keyStates || []).filter(state => state?.disabled).length;
-    const statusDetail = !provider.enabled ? "disabled" : health[name]?.message || "not tested";
+    const autoDisabled = (provider.keyStates || []).filter(state => state?.disabled && state.source === "auto").length;
+    const healthInfo = health[name] || {};
+    const failing = healthInfo.failingKeys || 0;
+    const statusDetail = !provider.enabled ? "disabled" : failing ? `${failing} of ${healthInfo.keys?.enabled ?? provider.apiKeyCount ?? 0} keys failing. ${healthInfo.message || ""}`.trim() : healthInfo.message || "not tested";
+    const disabledNote = disabledKeys ? `<span class="provider-status-text" title="${escapeHtml(`${autoDisabled} disabled automatically, ${disabledKeys - autoDisabled} by hand`)}"> / ${disabledKeys} off</span>` : "";
     return `<article class="provider-card" data-provider-card="${escapeHtml(name)}">
       <div class="provider-row provider-grid">
         <div class="provider-main"><div><span class="provider-name">${escapeHtml(label)}${provider.hasApiKey ? "" : ' <span class="provider-status-text">key missing</span>'}</span><span class="provider-url">${escapeHtml(providerEndpointLabel(provider))} · ${escapeHtml(name)}</span></div></div>
         <div class="provider-status-cell"><span class="status-label" title="${escapeHtml(statusDetail)}"><span class="status-dot ${status.dot}"></span>${status.label}</span></div>
-        <span class="num col-keys">${provider.apiKeyCount || 0}${disabledKeys ? `<span class="provider-status-text"> / ${disabledKeys} off</span>` : ""}</span>
+        <span class="num col-keys">${provider.apiKeyCount || 0}${disabledNote}</span>
         <span class="num col-rpm">${number(usage.rpm)}</span>
         <span class="num col-rpd">${number(usage.rpd)}</span>
         <span class="num col-tpd">${number(usage.tpd)}</span>
@@ -291,11 +370,12 @@ function renderProviders() {
             : `<label class="field"><span>Endpoint URL</span><input data-field="baseUrl" value="${escapeHtml(provider.baseUrl)}" autocomplete="url" spellcheck="false"></label>`}
         </div>
         <label class="toggle-row"><span>Accept Chat Completions and translate to Responses</span><span class="switch"><input type="checkbox" data-field="chatViaResponses" ${provider.chatViaResponses ? "checked" : ""} ${provider.upstreamApi === "responses" ? "" : "disabled"}><span class="switch-track"></span></span></label>
+        ${name === "hanzo" ? `<label class="toggle-row"><span>Auto-mint keys for this provider</span><span class="switch"><input type="checkbox" data-field="autoMint" ${provider.autoMint !== false ? "checked" : ""}><span class="switch-track"></span></span></label>` : ""}
         ${provider.fixedModel ? `<div class="locked-model"><span>Fixed model</span><code>${escapeHtml(provider.fixedModel)}</code></div>` : ""}
         <details class="key-pool"><summary class="key-pool-summary">API keys <span class="key-pool-count">${provider.apiKeyCount || 0} saved</span></summary><p class="fine-print">One key is assigned per response and released when it finishes. Blank replace fields keep saved keys.</p>
         <div class="key-table"><div class="key-head"><span>#</span><span>Key</span><span>Status</span><span>Usage now</span><span></span></div>${Array.from({ length: provider.apiKeyCount || 0 }, (_, index) => savedKeyRowHtml(index, (provider.keyStates || [])[index])).join("")}</div>
         <label class="field"><span>Add keys, one per line</span><textarea data-add-keys rows="2" autocomplete="off" spellcheck="false" placeholder="Paste new keys here"></textarea><small>New keys are not shown again. Up to 1000 keys per provider.</small></label></details>
-        <div class="limit-block"><div class="limit-title"><strong>Default limits</strong><span>Used now: ${escapeHtml(usageText(usage))}</span></div>${limitInputsHtml("data-provider-limit", provider.limits || {})}<small class="fine-print">A key without its own limit uses the route limit, then these provider defaults.</small></div>
+        <div class="limit-block"><div class="limit-title"><strong>Default limits</strong><span>Used now: ${escapeHtml(usageText(usage))}${cache.cacheRead || cache.cacheWrite ? ` · cache ${escapeHtml(String(cache.cacheRead || 0))} read / ${escapeHtml(String(cache.cacheWrite || 0))} written` : ""}</span></div>${limitInputsHtml("data-provider-limit", provider.limits || {})}<small class="fine-print">A key without its own limit uses the route limit, then these provider defaults.</small></div>
         <div class="provider-warning" data-provider-warning="${escapeHtml(name)}" hidden></div>
         <div class="provider-footer"><button class="button secondary small" data-test-provider="${escapeHtml(name)}" type="button">Test connection</button><span class="connection-result" data-provider-result="${id}">${name === "cloudflare" ? "Tests Cloudflare model search; no generation credits used." : "Tests GET /models; no generation credits used."}</span><button class="button danger small" data-delete-provider="${escapeHtml(name)}" type="button">Remove provider</button></div>
       </div>
@@ -463,6 +543,7 @@ function readProviderCard(name) {
     visibility: $("[data-field='visibility']", card).value,
     upstreamApi: $("[data-field='upstreamApi']", card).value || null,
     ...($("[data-field='chatViaResponses']", card)?.checked && $("[data-field='upstreamApi']", card).value === "responses" ? { chatViaResponses: true } : {}),
+    ...(name === "hanzo" ? { autoMint: $("[data-field='autoMint']", card)?.checked !== false } : {}),
     ...(current.fixedModel ? { fixedModel: current.fixedModel } : {})
   };
   const accountId = $("[data-field='accountId']", card);
@@ -534,7 +615,19 @@ async function saveChanges() {
   button.disabled = true;
   try {
     const update = collectSettings();
-    settings = await api("/admin/settings", { method: "PUT", body: JSON.stringify(update) });
+    const saved = await api("/admin/settings", { method: "PUT", body: JSON.stringify(update) });
+    // PUT returns no usage; carry the current rolling usage/cache over to the fresh key states.
+    const priorProviders = settings.providers || {};
+    for (const [name, provider] of Object.entries(saved.providers || {})) {
+      if (!provider?.keyStates) continue;
+      const prior = priorProviders[name]?.keyStates || [];
+      provider.keyStates = provider.keyStates.map((state, index) => ({
+        ...state,
+        ...(prior[index]?.usage ? { usage: prior[index].usage } : {}),
+        ...(prior[index]?.cache ? { cache: prior[index].cache } : {})
+      }));
+    }
+    settings = saved;
     if (update.server.proxyApiKey) sessionStorage.setItem("relay_proxy_key", update.server.proxyApiKey);
     discoveredModels = structuredClone(settings.modelCatalogs || {});
     savedProviderIds = new Set(Object.keys(settings.providers));
@@ -723,6 +816,25 @@ const HF_TOKEN_SOURCES = {
 };
 let hfConfig = null;
 let hfPollTimer = null;
+let hfLoaded = false;
+
+function hfErrorText(message) {
+  const text = String(message || "Upload failed.");
+  if (/fetch failed|Failed to fetch|ECONNREFUSED|ENOTFOUND|UND_ERR_|ETIMEDOUT|ECONNRESET/i.test(text)) {
+    return `Could not reach Hugging Face: ${text}`;
+  }
+  return text;
+}
+
+function renderHfAvailability() {
+  const available = hfConfig !== null;
+  for (const id of ["#hf-save", "#hf-roll", "#hf-upload"]) {
+    const button = $(id);
+    if (button) button.disabled = !available;
+  }
+  const box = $("#hf-export-status");
+  if (box && !available) box.textContent = "Hugging Face export is not available on this server build. Restart the proxy to load it.";
+}
 
 function renderHfStatus(status) {
   const pill = $("#hf-export-state");
@@ -734,7 +846,7 @@ function renderHfStatus(status) {
   pill.className = `state-text${state === "error" ? " bad" : state === "success" ? " good" : ""}`;
   pill.textContent = labels[state] || "idle";
   const running = state === "running";
-  button.disabled = running;
+  button.disabled = running || hfConfig === null;
   button.textContent = running ? "Uploading…" : "Upload conversations";
   box.className = `export-status ${state === "success" ? "success" : state === "error" ? "error" : ""}`;
   if (running) {
@@ -748,39 +860,67 @@ function renderHfStatus(status) {
     return;
   }
   if (state === "error") {
-    box.textContent = status.message || "Upload failed.";
+    box.textContent = hfErrorText(status.message);
     return;
   }
   box.textContent = hfConfig?.repoId ? "Ready. The upload runs in the background and does not block requests." : "Set a dataset repo, then upload.";
 }
 
+function renderHfRoll(roll) {
+  const line = $("#hf-roll-status");
+  if (!line) return;
+  if (!roll) { line.textContent = ""; return; }
+  const prefix = roll.prefix || "";
+  const when = roll.lastArchivedAt ? ` · last batch ${new Date(roll.lastArchivedAt).toLocaleTimeString()}` : "";
+  const busy = roll.state === "rolling" ? " A roll-up is running now." : "";
+  const count = roll.archived ? ` ${roll.archived} batch${roll.archived === 1 ? "" : "es"} archived.` : "";
+  const error = roll.lastError ? ` Last roll error: ${hfErrorText(roll.lastError)}` : "";
+  line.textContent = `Automatic batches: every ${roll.batch} conversations, the oldest ${roll.batch} are moved and uploaded as ${prefix}00001.jsonl, ${prefix}00002.jsonl, … ${roll.enabled ? "Automatic archiving is on." : "Save a dataset repo and token to turn it on."}${count}${when}.${busy}${error}`;
+}
+
 function applyHfConfig(config) {
   hfConfig = config;
+  hfLoaded = true;
+  if (settings && typeof config.revision === "number") settings.revision = config.revision;
   $("#hf-repo").value = config.repoId || "";
   $("#hf-path").value = config.path || "conversations.jsonl";
   $("#hf-create").checked = config.create !== false;
   $("#hf-private").checked = config.private !== false;
   $("#hf-token").value = "";
+  const clearRow = $("#hf-clear-token-row");
+  const clearBox = $("#hf-clear-token");
+  if (clearBox) clearBox.checked = false;
+  if (clearRow) clearRow.hidden = config.tokenSource !== "settings";
   $("#hf-token-source").textContent = HF_TOKEN_SOURCES[config.tokenSource] || HF_TOKEN_SOURCES.none;
   renderHfStatus(config.status);
+  renderHfRoll(config.roll);
 }
 
-function startHfPolling() {
+function startHfPolling(failures = 0) {
   clearTimeout(hfPollTimer);
   hfPollTimer = setTimeout(async () => {
     try {
       const config = await api("/admin/export/huggingface");
       hfConfig = config;
+      if (settings && typeof config.revision === "number") settings.revision = config.revision;
       renderHfStatus(config.status);
-      if (config.status.state === "running") {
-        startHfPolling();
-      } else if (config.status.state === "success") {
+      renderHfRoll(config.roll);
+      const state = config.status?.state || "idle";
+      if (state === "running") {
+        startHfPolling(0);
+      } else if (state === "success") {
         toast("Chat log uploaded to Hugging Face.");
-      } else if (config.status.state === "error") {
-        toast(config.status.message || "Hugging Face upload failed.", "error");
+      } else if (state === "error") {
+        toast(hfErrorText(config.status.message), "error");
       }
     } catch (error) {
-      toast(error.message, "error");
+      // Keep polling through transient failures so the upload button cannot get stuck.
+      if (failures < 8) {
+        startHfPolling(failures + 1);
+      } else {
+        toast(`Could not refresh the Hugging Face upload status: ${error.message}`, "error");
+        await loadHfExport(false);
+      }
     }
   }, 1500);
 }
@@ -789,10 +929,21 @@ async function loadHfExport(applyFields = true) {
   try {
     const config = await api("/admin/export/huggingface");
     if (applyFields) applyHfConfig(config);
-    else { hfConfig = config; renderHfStatus(config.status); }
-    if (config.status.state === "running") startHfPolling();
+    else {
+      hfConfig = config;
+      if (settings && typeof config.revision === "number") settings.revision = config.revision;
+      renderHfStatus(config.status);
+      renderHfRoll(config.roll);
+    }
+    if (config.status?.state === "running") startHfPolling();
   } catch (error) {
-    toast(`Could not load Hugging Face settings: ${error.message}`, "error");
+    hfConfig = null;
+    hfLoaded = false;
+    if (error.status === 404) {
+      renderHfAvailability();
+      return;
+    }
+    if (applyFields) toast(`Could not load Hugging Face settings: ${error.message}`, "error");
   }
 }
 
@@ -801,12 +952,14 @@ $("#hf-save")?.addEventListener("click", async () => {
   button.disabled = true;
   try {
     const token = $("#hf-token").value.trim();
+    const clearToken = Boolean($("#hf-clear-token")?.checked) && !token;
     const config = await api("/admin/export/huggingface", { method: "PUT", body: JSON.stringify({
       repoId: $("#hf-repo").value.trim(),
       path: $("#hf-path").value.trim() || "conversations.jsonl",
       create: $("#hf-create").checked,
       private: $("#hf-private").checked,
-      ...(token ? { token } : {})
+      ...(token ? { token } : {}),
+      ...(clearToken ? { token: "" } : {})
     }) });
     applyHfConfig(config);
     toast("Hugging Face export settings saved.");
@@ -814,6 +967,31 @@ $("#hf-save")?.addEventListener("click", async () => {
     toast(error.message, "error");
   } finally {
     button.disabled = false;
+  }
+});
+
+$("#hf-roll")?.addEventListener("click", async () => {
+  if (!hfConfig?.repoId) return toast("Save a dataset repo before archiving a batch.", "error");
+  if (!hfConfig.hasToken) return toast("Save a Hugging Face token before archiving a batch.", "error");
+  const button = $("#hf-roll");
+  const statusLine = $("#hf-roll-status");
+  const previous = statusLine ? statusLine.textContent : "";
+  button.disabled = true;
+  const label = button.textContent;
+  button.textContent = "Archiving…";
+  if (statusLine) statusLine.textContent = "Archiving one batch of conversations to Hugging Face…";
+  try {
+    const result = await api("/admin/export/huggingface/roll", { method: "POST" });
+    if (result.roll) renderHfRoll(result.roll);
+    toast(result.message || "Batch finished.");
+    await loadChats();
+  } catch (error) {
+    toast(hfErrorText(error.message), "error");
+    if (statusLine) statusLine.textContent = previous;
+    await loadHfExport(false);
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
   }
 });
 
@@ -828,6 +1006,8 @@ $("#hf-upload")?.addEventListener("click", async () => {
   } catch (error) {
     button.disabled = false;
     toast(error.message, "error");
+    // A 409 means another tab/job is uploading: attach to its polling.
+    if (error.status === 409) { await loadHfExport(false); startHfPolling(); }
   }
 });
 
@@ -835,6 +1015,7 @@ function showView(name) {
   if (!viewMeta[name]) name = "overview";
   if (name === "overview") void loadOverviewData();
   if (name === "errors") void loadErrors();
+  if (name === "audit") void loadAudit();
   if (name === "proxies") void loadProxies();
   if (name === "chats") { void loadChats(); void loadHfExport(); }
   $$(".view").forEach(view => { view.hidden = view.id !== `view-${name}`; });
@@ -1142,6 +1323,7 @@ document.addEventListener("click", async event => {
 
 document.addEventListener("input", event => {
   if (!settings || !event.target.closest("#dashboard")) return;
+  if (event.target.closest("#hf-export-panel")) return;
   if (event.target.id === "catalog-search") return;
   if (event.target.matches(".model-public")) {
     event.target.closest(".model-card").querySelector(".model-title").textContent = event.target.value || "Untitled model";
@@ -1151,6 +1333,7 @@ document.addEventListener("input", event => {
 
 document.addEventListener("change", event => {
   if (!settings || !event.target.closest("#dashboard")) return;
+  if (event.target.closest("#hf-export-panel")) return;
   if (event.target.id === "catalog-search") return;
   if (event.target.matches("[data-catalog-model]")) {
     settings.modelAvailability ||= {};
@@ -1189,6 +1372,94 @@ setInterval(async () => {
   try {
     health = await api("/admin/status");
     updateProviderWarnings();
+    refreshProviderStatusCells();
+    renderDisabledSummary();
+  } catch {
+    // Keep the current status when a background refresh fails.
+  }
+}, 15_000);
+
+let auditFilter = "";
+const AUDIT_OUTCOMES = {
+  success: ["ok", "succeeded"],
+  interrupted: ["warn", "stream interrupted"],
+  failed: ["bad", "failed"],
+  client_error: ["bad", "client error"],
+  key_limits: ["warn", "key limits"],
+  no_provider: ["warn", "no provider"]
+};
+
+function auditRowHtml(entry) {
+  const outcomeKey = Object.hasOwn(AUDIT_OUTCOMES, entry.outcome) ? AUDIT_OUTCOMES[entry.outcome] : ["", entry.outcome || "unknown"];
+  const [tone, label] = outcomeKey;
+  const route = [entry.provider, entry.upstreamModel].filter(Boolean).join(" · ");
+  const key = Number.isInteger(entry.keyIndex) ? ` · key ${entry.keyIndex + 1}` : "";
+  const tokens = entry.tokens?.total ? number(entry.tokens.total) : "—";
+  const cache = entry.tokens?.cacheRead || entry.tokens?.cacheWrite
+    ? `${number(entry.tokens.cacheRead || 0)} / ${number(entry.tokens.cacheWrite || 0)}`
+    : "—";
+  const status = Number(entry.status) || 0;
+  const statusClass = status >= 500 || !status ? "bad" : status >= 400 ? "warn" : "ok";
+  const attempts = (entry.attempts || []).length;
+  const stream = entry.stream ? " · stream" : "";
+  const title = `${entry.model}${route ? ` → ${route}${key}` : ""}${entry.endpoint ? ` · ${entry.endpoint}` : ""}${stream} · ${entry.latencyMs} ms · ${attempts} attempt${attempts === 1 ? "" : "s"}${entry.error ? ` · ${entry.error}` : ""}`;
+  const errorText = entry.error ? `<span class="audit-error" title="${escapeHtml(entry.error)}">${escapeHtml(entry.error)}</span>` : "";
+  return `<div class="data-row audit-row" title="${escapeHtml(title)}"><span class="dim mono">${escapeHtml(new Date(entry.at).toLocaleTimeString())}</span><span class="audit-id" title="${escapeHtml(entry.requestId)}">${escapeHtml((entry.requestId || "—").slice(0, 12))}</span><span class="strong mono">${escapeHtml(entry.model)}</span><span class="audit-route mono">${escapeHtml(route || "—")}${escapeHtml(key)}</span><span class="audit-outcome ${tone}">${escapeHtml(label)}${errorText}</span><span class="num status-code ${statusClass}">${status || "—"}</span><span class="num">${escapeHtml(entry.latencyMs ?? 0)}</span><span class="num">${tokens}</span><span class="num">${cache}</span></div>`;
+}
+
+let auditSequence = 0;
+async function loadAudit() {
+  const list = $("#audit-list");
+  if (!list) return;
+  const sequence = ++auditSequence;
+  list.innerHTML = `<div class="data-empty">Loading requests…</div>`;
+  try {
+    const query = new URLSearchParams({ limit: "500" });
+    if (auditFilter) query.set("outcome", auditFilter);
+    const result = await api(`/admin/audit?${query}`);
+    if (sequence !== auditSequence) return;
+    const entries = result.data || [];
+    const summary = $("#audit-summary");
+    if (summary) summary.textContent = entries.length
+      ? `${entries.length} request${entries.length === 1 ? "" : "s"} shown · newest first · up to 500 kept in memory`
+      : "";
+    list.innerHTML = entries.length ? entries.map(auditRowHtml).join("") : `<div class="data-empty">No requests recorded yet${auditFilter ? " for this outcome" : ""}.</div>`;
+  } catch (error) {
+    if (sequence !== auditSequence) return;
+    list.innerHTML = `<div class="data-empty">Could not load requests: ${escapeHtml(error.message)}</div>`;
+  }
+}
+
+$("#refresh-audit")?.addEventListener("click", loadAudit);
+$("#audit-filter")?.addEventListener("change", event => {
+  auditFilter = event.target.value;
+  void loadAudit();
+});
+$("#clear-audit")?.addEventListener("click", async () => {
+  if (!confirm("Clear the request trail?")) return;
+  try {
+    await api("/admin/audit/reset", { method: "POST" });
+    toast("Request trail cleared.");
+    await loadAudit();
+  } catch (error) {
+    toast(error.message, "error");
+  }
+});
+
+// One shared status refresh: live provider health, the disabled-key summary and
+// the settings revision (so background key auto-disable does not cause a stale-revision 409).
+setInterval(async () => {
+  if (!settings || document.hidden) return;
+  try {
+    const [statuses, revision] = await Promise.all([
+      api("/admin/status"),
+      api("/admin/revision").catch(() => null)
+    ]);
+    health = statuses;
+    if (revision && typeof revision.revision === "number") settings.revision = revision.revision;
+    updateProviderWarnings();
+    refreshProviderStatusCells();
+    renderDisabledSummary();
     renderOverview();
   } catch {
     // Keep the current status when a background refresh fails.
@@ -1196,22 +1467,94 @@ setInterval(async () => {
 }, 15_000);
 
 let proxyInfo = null;
+let proxyPollTimer = null;
 
 async function loadProxies() {
   try {
     proxyInfo = await api("/admin/proxies");
     renderProxies();
+    const running = Object.values(proxyInfo.jobs || {}).some(job => job.state === "running")
+      || proxyInfo.autoMint?.running;
+    if (running) scheduleProxyPoll();
+    // Keep the background-checker summary fresh while the view is open.
+    if (proxyInfo.checker?.enabled && !running) {
+      clearTimeout(proxyPollTimer);
+      proxyPollTimer = setTimeout(async () => {
+        if (!$("#view-proxies") || $("#view-proxies").hidden) return;
+        await loadProxies();
+      }, 10_000);
+    }
   } catch (error) {
     toast(error.message, "error");
   }
 }
 
+function proxyJobsHtml(jobs) {
+  const labels = { check: "Check", import: "Import", mint: "Mint" };
+  const parts = [];
+  for (const [name, job] of Object.entries(jobs || {})) {
+    if (!job || job.state === "idle") continue;
+    const when = job.finishedAt ? new Date(job.finishedAt).toLocaleTimeString() : "running";
+    const result = job.state === "success" && job.result
+      ? name === "check" ? `${job.result.alive} alive / ${job.result.dead} dead`
+        : name === "import" ? `${job.result.added} added, ${job.result.total} total`
+          : `minted ${job.result.minted?.length ?? 0}, capped ${job.result.capped?.length ?? 0}, errors ${job.result.errors?.length ?? 0}`
+      : "";
+    parts.push(`${labels[name] || name}: ${job.state}${result ? ` · ${result}` : ""}${job.message && job.state !== "success" ? ` · ${job.message}` : ""} (${when})`);
+  }
+  return parts.join("  ·  ");
+}
+
+function scheduleProxyPoll() {
+  clearTimeout(proxyPollTimer);
+  proxyPollTimer = setTimeout(async () => {
+    if (!$("#view-proxies") || $("#view-proxies").hidden) return;
+    await loadProxies();
+    const stillRunning = Object.values(proxyInfo?.jobs || {}).some(job => job.state === "running") || proxyInfo?.autoMint?.running;
+    if (stillRunning) scheduleProxyPoll();
+  }, 1200);
+}
+
 function renderProxies() {
   const list = $("#proxy-list");
   if (!list || !proxyInfo) return;
-  const { proxies, state, keys } = proxyInfo;
+  const { proxies, state, keys, jobs, autoMint } = proxyInfo;
   const summary = $("#proxy-summary");
   if (summary) summary.textContent = `${proxies.length} proxies · ${keys.total} keys (${keys.healthy} healthy, target ${keys.target})`;
+  const autoMintLine = $("#proxy-automint");
+  if (autoMintLine) {
+    const parts = [];
+    if (!autoMint.enabled) parts.push("Auto-mint is off (environment switch).");
+    else if (!autoMint.providerConfigured) parts.push("Auto-mint is idle: no hanzo provider configured.");
+    else if (!autoMint.providerEnabled) parts.push("Auto-mint is idle: the hanzo provider is disabled.");
+    else if (!autoMint.providerAutoMint) parts.push("Auto-mint is off for the hanzo provider (toggle it in Providers).");
+    else parts.push(`Auto-mint runs every minute · target ${keys.target} healthy keys.`);
+    if (autoMint.running) parts.push("A mint run is in progress.");
+    else if (autoMint.lastOutcome && autoMint.lastOutcome !== "idle") {
+      const when = autoMint.lastFinishedAt ? new Date(autoMint.lastFinishedAt).toLocaleTimeString() : "";
+      parts.push(`Last run ${when}: ${autoMint.lastOutcome}${autoMint.lastMessage ? ` · ${autoMint.lastMessage}` : ""}`);
+    } else parts.push("No auto-mint run has finished yet.");
+    if (autoMint.enabled && autoMint.providerConfigured && autoMint.providerEnabled && autoMint.providerAutoMint && keys.healthy === 0 && keys.total > 0) {
+      parts.push(`All ${keys.total} saved Hanzo keys are disabled or spent, so minting is not healthy-key limited until new keys arrive.`);
+    }
+    autoMintLine.textContent = parts.join(" ");
+    autoMintLine.classList.toggle("warn", !autoMint.enabled || !autoMint.providerAutoMint || (keys.total > 0 && keys.healthy === 0));
+  }
+  const checkerLine = $("#proxy-checker");
+  if (checkerLine && proxyInfo.checker) {
+    const checker = proxyInfo.checker;
+    if (!checker.enabled) checkerLine.textContent = "Background checker is off (environment switch). Use Check all to refresh proxies.";
+    else {
+      const last = checker.lastFinishedAt ? ` · last sweep ${new Date(checker.lastFinishedAt).toLocaleTimeString()} (${checker.lastAlive} alive / ${checker.lastDead} dead)` : " · no sweep finished yet";
+      checkerLine.textContent = `Background checker every ${Math.round(checker.intervalMs / 1000)} s · ${checker.due ?? 0} due · ${checker.concurrency} at a time${last}${checker.lastMessage ? ` · ${checker.lastMessage}` : ""}`;
+    }
+  }
+  const jobsLine = $("#proxy-jobs");
+  if (jobsLine) {
+    const text = proxyJobsHtml(jobs);
+    jobsLine.hidden = !text;
+    jobsLine.textContent = text ? `Background jobs  ·  ${text}` : "";
+  }
   const now = Date.now();
   list.innerHTML = proxies.length ? proxies.map(proxy => {
     const entry = (state.proxies || {})[proxy] || {};
@@ -1255,29 +1598,76 @@ document.addEventListener("click", async event => {
     return;
   }
   if (event.target.closest("#proxy-check")) {
-    toast("Checking proxies…");
-    await proxyAction("/admin/proxies/check", null, result => {
-      const alive = Object.values(result.state.proxies || {}).filter(entry => entry.alive).length;
-      return `${alive} of ${result.proxies.length} proxies alive.`;
-    });
+    await runProxyJob("check", "/admin/proxies/check", null, result => `${result.alive} of ${result.proxies.length} proxies alive.`);
     return;
   }
   if (event.target.closest("#proxy-import")) {
-    toast("Importing proxy lists…");
-    await proxyAction("/admin/proxies/import", { source: "both" }, result => `Imported ${result.added} new proxies (${result.total} total).`);
+    await runProxyJob("import", "/admin/proxies/import", { source: "both" }, result => `Imported ${result.added} new proxies (${result.total} total).`);
     return;
   }
   if (event.target.closest("#proxy-import-socks")) {
-    toast("Scraping SOCKS proxy lists…");
-    await proxyAction("/admin/proxies/import", { source: "socks" }, result => `Imported ${result.added} new SOCKS proxies (${result.total} total).`);
+    await runProxyJob("import", "/admin/proxies/import", { source: "socks" }, result => `Imported ${result.added} new SOCKS proxies (${result.total} total).`);
     return;
   }
   if (event.target.closest("#proxy-mint")) {
-    toast("Minting keys through idle proxies…");
-    await proxyAction("/admin/proxies/mint", { perProxy: 10, limit: 10 }, result => `Minted ${result.minted.length} keys · ${result.capped.length} capped · ${result.errors.length} errors.`);
+    await runProxyJob("mint", "/admin/proxies/mint", { perProxy: 10, limit: 10 }, result => `Minted ${result.minted.length} keys · ${result.capped.length} capped · ${result.errors.length} errors.`);
     return;
   }
 });
+
+/** Start one of the slow proxy jobs, which answer at once, then poll until it finishes. */
+async function runProxyJob(name, path, body, messageOf) {
+  try {
+    let started;
+    try {
+      started = await api(path, { method: "POST", ...(body ? { body: JSON.stringify(body) } : {}) });
+    } catch (error) {
+      // A 409 means the job is already running elsewhere: attach to it instead of failing.
+      if (error.status !== 409) throw error;
+    }
+    if (started?.state === "running") {
+      toast(started.message || "Job started in the background…");
+      renderJobLine({ ...(proxyInfo?.jobs || {}), [name]: started });
+    }
+    const finished = await waitForProxyJob(name);
+    if (finished.state === "success") {
+      toast(messageOf(finished.result));
+    } else if (finished.state === "error") {
+      toast(finished.message || "The job failed.", "error");
+    }
+    await loadProxies();
+  } catch (error) {
+    toast(error.message, "error");
+  }
+}
+
+function renderJobLine(jobs) {
+  const line = $("#proxy-jobs");
+  if (!line) return;
+  const text = proxyJobsHtml(jobs);
+  line.hidden = !text;
+  line.textContent = text ? `Background jobs  ·  ${text}` : "";
+}
+
+async function waitForProxyJob(name) {
+  const deadline = Date.now() + 180_000;
+  let idleTicks = 0;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    try {
+      const jobs = await api("/admin/proxies/jobs");
+      const job = jobs[name];
+      renderJobLine(jobs);
+      if (job && job.state !== "running") return job;
+      // A missing/idle job right after starting is treated as pending for a short grace period.
+      if (!job || job.state === "idle") idleTicks += 1;
+      if (idleTicks > 10) return { state: "error", message: "The background job did not start or its status was lost." };
+    } catch {
+      // keep polling until the deadline
+    }
+  }
+  return { state: "error", message: "Timed out waiting for the background job. Check the Proxies page again." };
+}
 
 if (sessionStorage.getItem("relay_proxy_key")) loadSettings();
 else showLogin();

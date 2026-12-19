@@ -5,38 +5,29 @@
 [![Fastify](https://img.shields.io/badge/Fastify-5-000000?logo=fastify&logoColor=white)](https://fastify.dev/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A self-hosted Node.js gateway that exposes **one OpenAI-compatible API** in front of multiple AI providers. Add provider keys, map public model names to upstream models, and get ordered fallback when a provider fails.
+Relay is a self-hosted Node.js gateway that exposes one OpenAI-compatible API in front of multiple AI providers. You add provider keys, map a public model name to an ordered list of upstream routes, and Relay falls back through them when a key or provider fails. A browser dashboard at `/admin` manages providers, key pools, routes, logs, and traffic.
 
-The dashboard makes providers, model catalogs, API-key pools, and routes manageable from a browser.
+![Relay architecture](docs/architecture.svg)
 
-```text
-OpenAI SDK / client
-        │
-        ▼
-  ┌───────────────┐
-  │  Relay proxy  │  proxy API key · model alias · failover · key leasing
-  └───────┬───────┘
-          │
-    ┌─────┼──────────┬──────────────┐
-    ▼     ▼          ▼              ▼
- OpenAI  Anthropic  Responses    Cloudflare
- compat.  native     native       Workers AI
-```
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full request lifecycle, subsystem table, storage layout, and background jobs.
 
 ## Features
 
 - **OpenAI-compatible surface** at `/v1`, `/paid/v1`, and `/open/v1`: models, chat completions, responses, and embeddings.
-- **Model-aware routing:** a public model name maps to an ordered list of provider/model routes.
-- **Automatic failover:** network errors, timeouts, auth failures, rate limits, unavailable models, and upstream 5xx responses move to another key or provider.
-- **Key leasing:** each in-flight response leases one provider key and releases it when the response finishes, including when a stream closes. Concurrent responses rotate across the least-busy keys instead of waiting.
-- **Live model catalogs:** fetch provider models, enable/disable individual models or whole providers, and create routes directly from the catalog.
-- **Provider adapters:** OpenAI-compatible APIs, native Anthropic Messages translation, Responses-to-Chat translation, and Cloudflare Workers AI.
-- **Local plugins:** provider-scoped hooks for base URLs, headers, request rewriting, and custom model discovery.
-- **Streaming:** SSE pass-through, plus SSE translation for Anthropic and Responses-backed chat completions.
-- **Private or public providers:** private models stay callable by name but are hidden from model discovery.
-- **Admin dashboard:** provider health, connection tests, masked key pools, route editing, an error log viewer, and safe live settings reloads.
-- **Bounded request retries:** failed upstream rounds are retried with backoff before the final error is returned.
-- **Optional HTTPS:** built-in TLS from certificate files, or run behind a reverse proxy.
+- **Model-aware routing.** A public model name maps to an ordered list of provider/model routes.
+- **Automatic failover.** Network errors, timeouts, auth failures, rate limits, unavailable models, and upstream 5xx responses move to the next key or provider.
+- **Key leasing.** Each in-flight response leases one provider key and releases it when the response or stream finishes. Concurrent responses rotate across the least-busy keys without waiting.
+- **Per-key limits.** RPM, RPD and TPD can be set per key, per route, and per provider. Keys at their limit are skipped before the upstream call.
+- **Key health.** A key that fails authentication is disabled and kept out of the pool. A provider with one bad key in a working pool shows a warning instead of going offline.
+- **Provider adapters.** OpenAI-compatible passthrough, Anthropic Messages translation, Responses-to-Chat translation, and Cloudflare Workers AI.
+- **Streaming.** SSE passthrough, translated SSE for Anthropic and Responses-backed chat, and automatic continuation when a passthrough stream is cut mid-content.
+- **Local plugins.** Provider-scoped hooks for base URLs, headers, request rewriting, and custom model discovery.
+- **Prompt-cache accounting.** Cache read and write tokens from Anthropic and OpenAI/Responses usage objects are recorded per key, per model, and per request.
+- **Audit trail.** The newest 500 requests are kept in memory with request ID, route, key index, latency, tokens, cache use, and outcome.
+- **Admin dashboard.** Provider health, disabled-key summary, connection tests, masked key pools, route editing, request trail, error log, saved conversations, and safe live settings edits.
+- **Hugging Face export.** Upload the chat log on demand, or let Relay archive it automatically in numbered batches of 1000 conversations.
+- **Proxy pool and key minting.** Check proxies, import public lists, and mint Hanzo keys through idle proxies on demand or on a timer.
+- **Optional HTTPS.** Built-in TLS from certificate files, or run behind a reverse proxy.
 
 ## Requirements
 
@@ -102,66 +93,57 @@ Most edits made through the dashboard apply immediately. **Host and port changes
 
 ### Environment variables
 
-| Variable | Purpose |
-| --- | --- |
-| `PORT` | Override the listening port |
-| `AI_PROXY_HOST` | Override the listening host |
-| `AI_PROXY_SETTINGS` | Use a different settings file |
-| `AI_PROXY_ERROR_LOG` | Use a different `errors.log` path |
-| `AI_PROXY_PLUGINS` | Use a different local plugin directory |
-| `AI_PROXY_MAX_KEYS` | API-key pool ceiling per provider (default 1000) |
-| `AI_PROXY_TLS_CERT` | HTTPS certificate chain path |
-| `AI_PROXY_TLS_KEY` | HTTPS private-key path |
-| `HF_TOKEN` | Hugging Face token for chat-log export (overrides a token saved by hfnode) |
-| `HF_ENDPOINT` | Hugging Face Hub base URL (default `https://huggingface.co`) |
-| `HF_HOME` | Hugging Face cache directory; hfnode stores its token under it |
-| `HF_TOKEN_PATH` | Override the hfnode token file location |
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT` | `server.port` | Override the listening port |
+| `AI_PROXY_HOST` | `server.host` | Override the listening host |
+| `AI_PROXY_SETTINGS` | `settings.json` | Use a different settings file |
+| `AI_PROXY_ERROR_LOG` | `errors.log` | Use a different error log path |
+| `AI_PROXY_CONVERSATIONS_FILE` | `conversations.jsonl` | Use a different chat log path |
+| `AI_PROXY_KEY_USAGE` | `key-usage.json` | Use a different usage file |
+| `AI_PROXY_PLUGINS` | `plugins/` | Use a different local plugin directory |
+| `AI_PROXY_MAX_KEYS` | `1000` | API-key pool ceiling per provider |
+| `AI_PROXY_LOG_MAX_BYTES` | `52428800` | Rotate `errors.log` to `.1` past this size (minimum 1024) |
+| `AI_PROXY_CONVERSATIONS_MAX_BYTES` | `52428800` | Rotate `conversations.jsonl` to `.1` past this size (minimum 1024) |
+| `AI_PROXY_HF_ROLL_SIZE` | `1000` | Conversations per automatic Hugging Face archive batch |
+| `AI_PROXY_HF_ROLL_ROOT` | `tmp/hf-roll` | Local folder for numbered archive files |
+| `AI_PROXY_MAX_CONTINUATIONS` | `5` | Maximum continuation requests for a cut passthrough stream |
+| `AI_PROXY_AUTOMINT` | on | Set to `0` to turn off the auto-mint timer |
+| `AI_PROXY_MINT_TARGET` | `12` | Healthy Hanzo key target for auto-mint |
+| `AI_PROXY_TLS_CERT` | | HTTPS certificate chain path |
+| `AI_PROXY_TLS_KEY` | | HTTPS private-key path |
+| `HF_TOKEN` | | Hugging Face token for chat-log export |
+| `HF_ENDPOINT` | `https://huggingface.co` | Hugging Face Hub base URL |
+| `HF_HOME` | `~/.cache/huggingface` | Hugging Face cache directory; hfnode stores its token under it |
+| `HF_TOKEN_PATH` | | Override the hfnode token file location |
 
 ## Dashboard
 
 ### Overview
 
-Shows provider health, configured model counts, active fallback routes, and the client base URL. Repeated upstream failures are surfaced here with a provider status link.
+Shows model, provider, route, key and chat counts, plus the newest saved chats and errors. A line under the summary lists every provider with disabled keys, split into automatic and manual disables. A second line totals prompt-cache tokens read and written today. The top-models table includes a cached read/write column.
+
+Repeated upstream failures are surfaced on the provider card with a status link.
 
 ### Providers
 
 - Add any OpenAI-compatible provider with a unique ID, endpoint URL, authentication mode, title, description, and visibility.
-- Store multiple API keys per provider (up to `AI_PROXY_MAX_KEYS`, 1000 by default). Saved keys are masked and never returned to the browser; fields are replace-only.
+- Store multiple API keys per provider (up to `AI_PROXY_MAX_KEYS`, 1000 by default). Saved keys are never returned to the browser; fields are replace-only.
 - Disable or enable each saved key in the key pool. A disabled key shows its reason and disable time. The setting persists in `providers.<name>.disabledKeys` in `settings.json`.
 - Set RPM, RPD and TPD limits per key, per provider, and per model route. A key without its own limit uses the route limit, then the provider default.
-- See current key usage and provider/model totals in the dashboard. Counts persist in `key-usage.json` across restarts.
+- See rolling usage and prompt-cache totals per key and per provider in the dashboard. Counts persist in `key-usage.json` across restarts; keys idle for more than 24 hours are pruned on save.
 - Test connections and fetch model lists without spending generation credits.
 - Remove any provider, including the bundled Stealth provider. Its catalog and routes are cleaned up atomically when saved.
 
-A key that returns HTTP 401 or 403, or a clear expired/invalid-key error, is disabled at once. The same request moves to the next key without waiting. The proxy skips disabled keys before trying them, and auto-minting does not count them as healthy stock. A disabled key comes back only when you enable it by hand or when an explicit connection test succeeds. A timer alone never re-enables it.
+A key that returns HTTP 401 or 403, or a clear expired or invalid-key error, is disabled at once and the same request moves to the next key. Disabled keys are skipped before any request is made, and auto-minting does not count them as healthy stock. A disabled key comes back only when you enable it by hand or when an explicit connection test succeeds.
 
-A key that reaches its request or token limit is skipped before the upstream call. The same request moves to the next key. If every key is at a limit, the proxy returns HTTP 429 with code `key_limits_reached`. It never waits for a window to reset.
+A key that reaches its request or token limit is skipped before the upstream call. The same request moves to the next key. If every key is at a limit, the proxy returns HTTP 429 with code `key_limits_reached` and does not wait for a window to reset.
+
+**Provider health** tracks failures per key. When some enabled keys are failing and others still work, the provider shows as a warning (`1 of 2 keys are failing`). It shows offline only when every enabled key is failing, and switches back to warning after 10 consecutive errors. A success clears that key's failure streak.
 
 **Visibility does not remove authentication.** Private providers are hidden from `/v1/models`, but their models can still be called directly by name with the proxy key.
 
-### Errors
-
-The **Errors** page reads the newest entries from `errors.log`, a JSON-lines file written with restricted permissions. Provider failures are recorded with status, provider, upstream model, request path, request ID, and a masked message. API keys are never written to it. The page supports manual refresh and clearing the log.
-
-### Hugging Face export
-
-On the **Chats** page, the **Hugging Face export** card uploads `conversations.jsonl` to a dataset repo:
-
-- Set the dataset repo (for example `username/relay-chats`) and an optional path in the repo (default `conversations.jsonl`).
-- **Create the repo if it is missing** is on by default, and the new repo is **private** by default. Both can be changed.
-- The token comes from the saved token field, then `HF_TOKEN`, then the token stored by [hfnode](https://github.com/uniqueplayer9102/hfnode) or `huggingface_hub` (`~/.cache/huggingface/stored_tokens` or `token`). The token is never returned to the browser or printed in logs.
-- Click **Upload conversations**. The proxy answers at once and uploads in the background through the vendored hfnode Hub protocol (preupload, LFS when the Hub asks for it, then one commit). Proxy traffic keeps flowing.
-- The card shows status, size, commit, and a link to the repo or commit.
-
-The upload reads a temporary snapshot of the log, so new chats can keep appending during the upload. The snapshot is copied to `tmp/hf` inside the proxy folder, then removed when the upload ends. The proxy checks free space there first and reports a clear error if the copy will not fit. The upload code is vendored from [hfnode](https://github.com/uniqueplayer9102/hfnode) (MIT), so no Python or extra runtime is needed.
-
-Admin API:
-
-| Method | Path | Description |
-| --- | --- | --- |
-| `GET` | `/admin/export/huggingface` | Safe config (no token), token source, and upload status |
-| `PUT` | `/admin/export/huggingface` | Save repo, path, privacy, create flag, and an optional token |
-| `POST` | `/admin/export/huggingface` | Start a background upload (HTTP 202) |
+For the Hanzo provider the editor also has an **Auto-mint keys for this provider** switch (`providers.hanzo.autoMint`).
 
 ### Models
 
@@ -171,6 +153,80 @@ Admin API:
 - Build ordered fallback chains and add routes manually when a provider has no discovery endpoint.
 
 Disabling a catalog model blocks every route using that provider/model pair. Enabling one creates or enables its public route. Click **Save changes** to persist selections.
+
+### Requests
+
+The **Requests** page shows the newest 500 finished requests from process memory. Each row has time, request ID, public model, route (`provider · upstream model · key N`), outcome, HTTP status, latency, total tokens, and cache read/write tokens. Outcomes are `succeeded`, `stream interrupted`, `failed`, `client error`, `key limits`, and `no provider`. Use the outcome filter to narrow the list, **Refresh** to reload, and **Clear trail** to reset it. Prompts and replies are not stored in the audit ring.
+
+The trail resets on restart. `GET /admin/audit` returns the same data.
+
+### Logs
+
+The **Logs** page reads the newest entries from `errors.log`, a JSON-lines file with restricted permissions. Provider failures record status, provider, upstream model, request path, request ID, and a masked message. API keys are never written to it. The page supports manual refresh and clearing the log.
+
+The file rotates to `errors.log.1` at 50 MB (`AI_PROXY_LOG_MAX_BYTES`), and the reader walks backward from the end of the file in 64 KB chunks instead of loading the whole log.
+
+### Proxies
+
+Proxies are used to mint Hanzo free-account keys.
+
+- Add proxies one per line, or import public lists. Addresses must be `host:port` or a URL with `http`, `https`, `socks4`, `socks4a`, `socks5`, or `socks5a` and an explicit port. Anything else is rejected with HTTP 400.
+- **Check all**, **Import lists**, **Import SOCKS**, and **Mint keys** start background jobs and return at once. The page polls `GET /admin/proxies/jobs` and shows the last result of each job. Only one job of each kind runs at a time; a second start returns HTTP 409.
+- The auto-mint line shows whether auto-mint is on, why it is idle, and the outcome of the last run: when, minted count, capped count, errors, or the skip reason.
+- Auto-mint runs every minute while the Hanzo pool has fewer healthy keys than `AI_PROXY_MINT_TARGET`. It skips the run when `AI_PROXY_AUTOMINT=0`, the Hanzo provider is missing or disabled, `providers.hanzo.autoMint` is `false`, or no proxy is ready.
+- Proxies parked by `wallet_signup_capped` return to the candidate list once their wait expires.
+
+### Proxies
+
+- **Check all** starts a background sweep of every saved proxy and answers at once (`POST /admin/proxies/check`, HTTP 202). Poll `GET /admin/proxies/jobs` for the result. Import lists, import SOCKS, and Mint keys behave the same way.
+- **Continuous background checker**: a timer (every `AI_PROXY_CHECK_INTERVAL_SEC`, default 30 s) checks the proxies that are due — alive ones older than `AI_PROXY_CHECK_TTL_SEC` (default 10 min), dead ones older than `AI_PROXY_CHECK_DEAD_TTL_SEC` (default 30 min), never-checked ones first — with at most `AI_PROXY_CHECK_CONCURRENCY` (default 16) at a time and an 8 s timeout each. One atomic save per batch merges into `proxies-state.json` under the same lock as mint and auto-mint, so capped/minted state is never lost; entries for proxies no longer in `settings.proxies` are pruned. `AI_PROXY_AUTOMINT=0` and `AI_PROXY_CHECK=0` switch the timers off. The Proxies page shows the checker line and refreshes while open.
+
+### Chats and Hugging Face export
+
+The **Chats** page lists saved conversations from `conversations.jsonl`, newest first, with bodies loaded only when you open a row. The list is backed by an in-memory byte-range index. When the file only grew, only the appended bytes are parsed, and an external append is picked up the next time the list is requested. At 50 MB (`AI_PROXY_CONVERSATIONS_MAX_BYTES`) the active file rotates to `.1`.
+
+**Repeated-history deltas.** Agent loops resend the whole chat history on every step, so consecutive saved conversations share long message prefixes. When a new conversation starts with the messages of an earlier saved one (matched by a hash of the prefix at checkpoints, and only when the messages are at least 4 KB), Relay stores only the new suffix plus `messagesBase: { id, count }`; the API, the Chats button and the Hugging Face snapshots merge the chain back into the full `messages` array. A delta is never used when the append would rotate the file, and kept delta rows are materialized if their base gets archived. Old full records already in the log still work. In a simulated agent loop this cut the log by ~78%.
+
+The **Hugging Face export** card uploads chats to a dataset repo:
+
+- Set the dataset repo (for example `username/relay-chats`) and an optional path in the repo (default `conversations.jsonl`).
+- **Create the repo if it is missing** is on by default, and the new repo is **private** by default. Both can be changed.
+- The token comes from the saved token field, then `HF_TOKEN`, then the token stored by [hfnode](https://github.com/uniqueplayer9102/hfnode) or `huggingface_hub` (`~/.cache/huggingface/stored_tokens` or `token`). The token is never returned to the browser or printed in logs.
+- **Upload conversations** answers at once and uploads a snapshot of the active log in the background through the vendored hfnode Hub protocol (preupload, LFS when the Hub asks for it, then one commit). The snapshot is copied to `tmp/hf` inside the proxy folder, removed when the upload ends, and the proxy checks free space there first.
+- **Archive one batch** runs the batch roll-up described below immediately.
+- The card shows upload status, size, commit, and a link to the repo or commit. The line under it shows the batch size, how many batches are archived, whether automatic archiving is on, when the last batch ran, and the last roll error if any.
+- Failures name the step that failed (repo create, list repo files, preupload, LFS batch, LFS upload, LFS verify, commit) and the underlying network cause (`ENOTFOUND`, `UND_ERR_CONNECT_TIMEOUT`, TLS codes, …), with presigned URLs and the token removed. The manual roll endpoint answers 502 for upstream/network failures, 429 for Hub rate limits, 504 for timeouts, 507 for a full disk, 409 while another roll-up is running, and 400 for missing configuration.
+
+**Automatic batch archiving.** Once export is configured (repo and token) and the active `conversations.jsonl` holds at least `AI_PROXY_HF_ROLL_SIZE` conversations (1000 by default), Relay moves the oldest 1000 out of the active log and uploads them to `<repo folder>/00001.jsonl`. The next 1000 become `00002.jsonl`, and so on. The number is the highest existing local file or repo file plus one, so numbers never repeat. After a short delay triggered by proxy traffic, and also on a 5-minute timer, Relay checks the count and archives any full batch. A failed upload is retried with exponential backoff instead of on every request.
+
+Archiving is ordered so nothing is lost. Relay takes the batch out of the active log under the same serialization used for new appends as a non-numbered pending snapshot, uploads it, and renames it to `0000N.jsonl` only after the upload commits (the commit message is `Archive some stuff`; manual uploads use `Upload conversations.jsonl from relay ai-proxy`). If the upload fails or the Hub ignores the file, the batch is put back at the front of the active log and the next attempt reuses the same number. If `conversations.jsonl` would rotate at its 50 MB cap while chats still need archiving, Relay archives them first (any remaining count, not just a full batch); if that upload fails the rotation is postponed so the chats are not lost. Pending snapshots left by a crash or restart are restored on the next roll. Completed local copies stay in `tmp/hf-roll/` (override with `AI_PROXY_HF_ROLL_ROOT`) as a durable record and number counter. The manual **Upload conversations** button still uploads the whole active log to the configured path and does not touch archived batches.
+
+Settings shape (`settings.json`, optional; the card writes it through the API):
+
+```json
+"huggingFace": {
+  "repoId": "username/relay-chats",
+  "path": "conversations.jsonl",
+  "private": true,
+  "create": true,
+  "token": "hf_..."
+}
+```
+
+`repoId` is required when the block exists; a saved token cannot contain whitespace or control characters, is never returned by the API, and is cleared by sending `token: ""` or `null`. `HF_TOKEN` and hfnode's saved token are used when no token is saved here. `HF_ENDPOINT` overrides the Hub URL and must be an http(s) URL without credentials, query or fragment.
+
+Admin API:
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/admin/export/huggingface` | Safe config (no token), token source, upload status, `roll` status (`enabled`, `batch`, `archived`, `pending`, `state`, `prefix`, `lastArchivedAt`, `lastError`, `archiveFolder`) and the settings `revision` |
+| `PUT` | `/admin/export/huggingface` | Save repo, path, privacy, create flag, and an optional token (`""` or `null` clears it) |
+| `POST` | `/admin/export/huggingface` | Start a background upload (HTTP 202, 409 if one is already running) |
+| `POST` | `/admin/export/huggingface/roll` | Archive one batch now (409 if a roll-up is already running or a concurrent take changed the log, 400 when export is not configured) |
+
+### Settings
+
+Server host, port, per-attempt upstream timeout, the default reasoning effort, the theme toggle, and the proxy API key live here. **Download settings** exports a copy without keys, tokens, or the proxy key.
 
 ### Restart
 
@@ -226,6 +282,29 @@ const response = await client.chat.completions.create({
 });
 ```
 
+Other endpoints:
+
+| Method | Path | Auth | Description |
+| --- | --- | --- | --- |
+| `GET` | `/health` | none | Uptime, model count, providers by state, saved/disabled/cooling key counts, disabled-key reasons by provider, cache token totals, request totals |
+| `GET` | `/admin/status` | proxy key | Per-provider health with key pool counts, failing key count, cooled count, and disabled-key indexes and sources |
+| `GET` | `/admin/stats` | proxy key | Request, attempt, error, failover, stream, continuation, and cache counters plus cooled keys per provider |
+| `GET` | `/admin/audit` | proxy key | Newest audit entries; query `limit`, `outcome`, `provider`, `model` |
+| `POST` | `/admin/audit/reset` | proxy key | Clear the audit ring |
+| `GET` | `/admin/revision` | proxy key | Current settings revision (the dashboard resyncs it after background key auto-disable or HF config saves) |
+| `GET` | `/admin/proxies` | proxy key | Proxy list, pool state, key stock, job status, auto-mint state |
+| `GET` | `/admin/proxies/jobs` | proxy key | Status of the proxy check, proxy import, and mint jobs |
+
+## Prompt cache accounting
+
+Relay records provider prompt-cache usage alongside normal token usage:
+
+- **Anthropic.** `cache_read_input_tokens` and `cache_creation_input_tokens` from `message_start` (and the final message) become `usage.prompt_tokens_details.cached_tokens` and `cache_creation_tokens` in translated chat responses and stream usage chunks.
+- **Responses.** `usage.input_tokens_details.cached_tokens` becomes `usage.prompt_tokens_details.cached_tokens` in translated chat responses and stream usage chunks.
+- **OpenAI-compatible passthrough.** The upstream `usage` object is forwarded unchanged, and `prompt_tokens_details.cached_tokens` / `cache_creation_tokens` are read when present.
+
+Cache tokens are stored in the rolling day buckets of `key-usage.json` for each key and each public model, shown on the Providers and Overview pages, exposed on each key state as `cache: { cacheRead, cacheWrite }`, and listed per request in the Requests view and `/admin/audit`. Process-wide totals appear in `/admin/stats` as `cacheReadTokens` and `cacheWriteTokens` and in `/health` as `cache.readTokens` and `cache.writeTokens`.
+
 ## Reasoning effort
 
 A client can ask for more or less reasoning per request. Accepted fields:
@@ -235,7 +314,7 @@ A client can ask for more or less reasoning per request. Accepted fields:
 - `reasoning: { "max_tokens": N }`: a token budget (N ≥ 1024) for providers that take one
 - `thinking`: `true`/`false`, `{ "type": "disabled" }`, or `{ "type": "enabled", "budget_tokens": N }`
 
-Each provider gets the value in its own format: `reasoning_effort` for OpenAI-compatible chat, `reasoning: { effort }` for Responses, and `thinking: { type: "enabled", budget_tokens }` for Anthropic. Effort alone gives generous Anthropic budgets: minimal/low 10240, medium 40960, high 81920, xhigh 160000, max 320000. Budgets are clamped to 60000 thinking tokens, and the Anthropic output `max_tokens` is raised to at least budget + 10240, clamped to 64000.
+Each provider gets the value in its own format: `reasoning_effort` for OpenAI-compatible chat, `reasoning: { effort }` for Responses, and `thinking: { type: "enabled", budget_tokens }` for Anthropic. Effort alone gives these Anthropic budgets: minimal/low 10240, medium 40960, high 81920, xhigh 160000, max 320000. Budgets are clamped to 60000 thinking tokens, and the Anthropic output `max_tokens` is raised to at least budget + 10240, clamped to 64000.
 
 `reasoning.max_tokens` is an optional explicit budget. For Anthropic it becomes the thinking budget directly (clamped to 60000). Other providers receive the matching effort level: up to 10240 low, 40960 medium, 81920 high, 160000 xhigh, above that max. Unknown values return HTTP 400.
 
@@ -265,15 +344,25 @@ Routes are tried in order:
 }
 ```
 
-Within a route, provider keys are leased in rotation. Any upstream error releases the key and retries another key. Retryable failures then continue to the next provider route.
+Within a route, provider keys are leased in rotation. Any upstream error releases the key and retries another enabled key on the same route. Retryable failures then continue to the next provider route. A full pass over the routes is retried up to three rounds with exponential backoff (200 ms, 400 ms), and only while some route still has an enabled, non-rejected key that is not in a hard cooldown and is under its limits.
 
-Failover only happens **before** a stream starts. If an upstream stream breaks after data has been sent, the proxy closes the stream instead of mixing two models in one response. Client disconnects cancel upstream work.
+Cooldowns after rate-limit or quota responses have two strengths:
+
+| Response | Cooldown | Retry in the same request |
+| --- | --- | --- |
+| `402` | 30 minutes | No (hard) |
+| `429` with `Retry-After` | Header value, clamped to 1 s – 5 h | No (hard) |
+| `429` without `Retry-After` | 60 seconds | Yes, after backoff (soft) |
+
+`Retry-After` accepts seconds or an HTTP date. Cooled keys are skipped by other requests while the cooldown lasts, and `/admin/stats` reports how many keys per provider are parked.
+
+Failover only happens **before** a stream starts. For OpenAI-compatible passthrough streams, if the upstream drops mid-content before a tool call begins, Relay re-asks the model to continue from the partial text and forwards the continuation as one client stream (up to `AI_PROXY_MAX_CONTINUATIONS` times, default 5). A stream idle longer than `server.timeoutMs` is aborted. Client disconnects cancel upstream work. Translated Anthropic and Responses streams close instead of continuing.
 
 ## Provider compatibility
 
 ### OpenAI-compatible
 
-Use the provider’s `/v1` base URL. Chat, Responses, and Embeddings are forwarded when the provider supports them.
+Use the provider's `/v1` base URL. Chat, Responses, and Embeddings are forwarded when the provider supports them.
 
 ### Anthropic Messages
 
@@ -281,7 +370,7 @@ Select **Anthropic Messages · translated** and use `https://api.anthropic.com/v
 
 ### Responses with Chat translation
 
-If a provider only supports Responses, enable **Accept Chat Completions · translate to Responses**. Chat-completion clients then work without calling the deprecated upstream chat endpoint.
+If a provider only supports Responses, enable **Accept Chat Completions · translate to Responses**. Chat-completion clients then work without calling the upstream chat endpoint.
 
 ### Cloudflare Workers AI
 
@@ -291,7 +380,7 @@ Enter the Cloudflare account ID and an API token with Workers AI access. The bas
 https://api.cloudflare.com/client/v4/accounts/<accountId>/ai/v1
 ```
 
-Model discovery uses Workers AI’s native `/ai/models/search` endpoint. Use `@cf/...` model names, such as `@cf/meta/llama-3.1-8b-instruct`.
+Model discovery uses Workers AI's native `/ai/models/search` endpoint. Use `@cf/...` model names, such as `@cf/meta/llama-3.1-8b-instruct`.
 
 ## Plugins
 
@@ -359,24 +448,35 @@ npm test        # Node test runner
 npm run build   # compile to dist/ and copy dashboard assets
 ```
 
-Tests cover authentication, secret masking, model aliases, routing and failover, key leasing, provider warnings, streaming, Anthropic and Responses translation, Cloudflare URLs, settings validation, live reloads, and dashboard assets.
+Tests cover authentication, secret masking, model aliases, routing and failover, key leasing, soft and hard cooldowns, per-key provider health, disabled-key reporting, proxy validation, log rotation and tail reads, conversation index and rotation, usage pruning and cache tokens, Anthropic and Responses translation including cache fields, the audit trail, background proxy jobs, auto-mint state, batch archiving and restore, streaming, Cloudflare URLs, settings validation, live reloads, and dashboard assets.
 
 ### Project layout
 
 ```text
 src/
-  server.ts      startup and shutdown
-  app.ts         routes, admin API, provider tests
-  proxy.ts       routing, failover, streaming handoff
-  settings.ts    validation, atomic persistence, revisions
-  providers.ts   provider URLs, headers, endpoint compatibility
-  key-pool.ts    per-response key leasing
-  plugins.ts     local provider plugin loader and hooks
-  anthropic.ts   Anthropic ↔ OpenAI translation
-  responses.ts   Responses ↔ Chat translation
-  admin.*        dashboard HTML, CSS, JavaScript
-test/            integration and unit tests
-scripts/         asset copying and key generation
+  server.ts          startup, shutdown, detached restart
+  app.ts             routes, admin API, provider tests, background jobs
+  proxy.ts           routing, failover, leases, streaming handoff, usage settlement
+  settings.ts        validation, atomic persistence, revisions
+  providers.ts       provider URLs, headers, endpoint compatibility, proxy validation
+  key-pool.ts        per-response key leasing and cooldowns
+  key-usage.ts       rolling usage and cache buckets
+  audit.ts           in-memory request audit ring
+  background-job.ts  one-at-a-time background job state
+  conversations.ts   chat log, byte-range index, rotation, batch take/restore
+  error-log.ts       rotating error log with tail reads
+  hf-export.ts       manual upload and automatic batch archiving
+  hfnode.ts          vendored Hugging Face Hub protocol
+  proxy-pool.ts      proxy checks, imports, SOCKS, account minting
+  plugins.ts         local provider plugin loader and hooks
+  anthropic.ts       Anthropic ↔ OpenAI translation
+  responses.ts       Responses ↔ Chat translation
+  reasoning.ts       reasoning effort and budget normalization
+  stats.ts           process-wide counters
+  admin.*            dashboard HTML, CSS, JavaScript
+docs/                architecture diagram
+test/                integration and unit tests
+scripts/             asset copying and key generation
 ```
 
 ## Contributing

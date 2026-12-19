@@ -12,6 +12,8 @@ export interface ProxyStats {
   keyFailovers: number;
   continuations: number;
   streams: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
 }
 
 function fresh(): ProxyStats {
@@ -24,7 +26,9 @@ function fresh(): ProxyStats {
     upstreamErrors: {},
     keyFailovers: 0,
     continuations: 0,
-    streams: 0
+    streams: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0
   };
 }
 
@@ -55,6 +59,11 @@ export function recordContinuation(): void {
 
 export function recordStream(): void {
   current.streams += 1;
+}
+
+export function recordCacheTokens(cacheRead: number, cacheWrite: number): void {
+  if (cacheRead > 0) current.cacheReadTokens += cacheRead;
+  if (cacheWrite > 0) current.cacheWriteTokens += cacheWrite;
 }
 
 export function getStats(): ProxyStats {

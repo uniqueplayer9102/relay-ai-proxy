@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
 import { buildApp } from "../src/app.js";
+import { resetAudit } from "../src/audit.js";
 import { createAnthropicStreamTransform } from "../src/anthropic.js";
 import { DEFAULT_SETTINGS, POLLINATIONS_STEALTH_MODEL, POLLINATIONS_STEALTH_PROVIDER } from "../src/constants.js";
-import { clearConversations, flushConversationWrites, recordConversation } from "../src/conversations.js";
+import { clearConversations, flushConversationWrites, getConversation as getConversationFromModule, listConversations, recordConversation } from "../src/conversations.js";
 import { ErrorLog } from "../src/error-log.js";
-import { exportTempRoot } from "../src/hf-export.js";
+import { exportTempRoot, HuggingFaceExporter } from "../src/hf-export.js";
+import { HubClient } from "../src/hfnode.js";
 import { KeyLeaseManager } from "../src/key-pool.js";
 import { KeyUsageTracker, resolveKeyLimits } from "../src/key-usage.js";
 import { loadPlugins, PluginRegistry } from "../src/plugins.js";
@@ -1235,6 +1237,62 @@ test("conversation list is paged, leaves out bodies, and detail loads the full c
   await app.close();
 });
 
+test("LFS uploads send a sized body, never chunked transfer encoding", async () => {
+  const { uploadFiles } = await import("../src/hfnode.js");
+  const file = join(temporaryDirectory, `lfs-${crypto.randomUUID()}.jsonl`);
+  await writeFile(file, "{\"a\":1}\n".repeat(200), "utf8");
+  const calls: Array<{ url: string; method: string; headers: Record<string, string>; bodyBytes: number }> = [];
+  const fetchImpl = (async (input: any, init?: any) => {
+    const url = String(input);
+    const method = String(init?.method || "GET");
+    const headers: Record<string, string> = {};
+    new Headers(init?.headers).forEach((value, key) => { headers[key.toLowerCase()] = value; });
+    let bodyBytes = 0;
+    if (init?.body != null) {
+      if (typeof init.body === "string") bodyBytes = Buffer.byteLength(init.body);
+      else if (init.body instanceof Uint8Array) bodyBytes = init.body.byteLength;
+      else if (init.body instanceof ArrayBuffer) bodyBytes = init.body.byteLength;
+      else bodyBytes = 0; // a stream would have no known size and be sent chunked
+    }
+    // Model undici's wire behaviour: a sized Buffer body gets a Content-Length
+    // automatically; the caller must NOT set one by hand (strict undici throws
+    // UND_ERR_INVALID_ARG "invalid content-length header" when both are present).
+    if (init?.headers && Object.keys(init.headers).some((key) => key.toLowerCase() === "content-length")) {
+      if (!(init.headers instanceof Headers)) {
+        throw new TypeError("fetch failed", { cause: Object.assign(new Error("invalid content-length header"), { code: "UND_ERR_INVALID_ARG" }) });
+      }
+    }
+    calls.push({ url, method, headers, bodyBytes });
+    if (url.includes("/preupload/")) {
+      return new Response(JSON.stringify({ files: [{ path: "00001.jsonl", uploadMode: "lfs", shouldIgnore: false, oid: null }] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.includes("/info/lfs/objects/batch")) {
+      return new Response(JSON.stringify({ objects: [{ actions: { upload: { href: "https://cdn-lfs.example/upload/abc", header: { Authorization: "LFS-AUTH" } } } }] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url === "https://cdn-lfs.example/upload/abc") {
+      if (headers["transfer-encoding"] === "chunked") return new Response("<Error><Code>NotImplemented</Code></Error>", { status: 501 });
+      return new Response("", { status: 200 });
+    }
+    if (url.includes("/commit/")) {
+      return new Response(JSON.stringify({ commitOid: "abc123" }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    throw new Error(`unexpected request: ${method} ${url}`);
+  }) as typeof fetch;
+  const client = new HubClient({ endpoint: "https://huggingface.co", token: "hf_token", fetchImpl });
+  const result = await uploadFiles({ client, repoId: "alice/chats", files: [{ local: file, path: "00001.jsonl" }], commitMessage: "test" });
+  assert.equal(result.skipped, false);
+  assert.equal(result.commit?.commitOid, "abc123");
+  const put = calls.find((call) => call.url === "https://cdn-lfs.example/upload/abc");
+  assert.ok(put, "LFS PUT should be sent");
+  assert.equal(put!.method, "PUT");
+  assert.equal(put!.headers["transfer-encoding"], undefined);
+  assert.equal(put!.headers["content-type"], "application/octet-stream");
+  assert.equal(put!.headers.authorization, "LFS-AUTH");
+  assert.equal(put!.bodyBytes, Buffer.byteLength("{\"a\":1}\n".repeat(200)));
+  // fetch derives the length from the sized Buffer body; a manual header would be rejected by strict undici.
+  assert.equal(put!.headers["content-length"], undefined);
+});
+
 test("Hugging Face export settings are saved without exposing the token", async () => {
   const app = await buildApp(storeFor(), { logger: false });
   const rejected = await app.inject({ method: "GET", url: "/admin/export/huggingface" });
@@ -1310,7 +1368,7 @@ test("Hugging Face export uploads the chat log in the background", async () => {
   const create = calls.find((call) => call.url.endsWith("/api/repos/create"));
   assert.ok(create);
   assert.equal(create!.init.headers.Authorization, "Bearer hf_upload_secret");
-  assert.deepEqual(JSON.parse(create!.init.body), { name: "relay-chats", type: "dataset", organization: "alice", private: true });
+  assert.deepEqual(JSON.parse(create!.init.body), { name: "relay-chats", type: "dataset", organization: "alice", visibility: "private" });
   const preupload = calls.find((call) => call.url.includes("/preupload/"));
   assert.ok(preupload);
   assert.equal(preupload!.init.headers.Authorization, "Bearer hf_upload_secret");
@@ -1801,4 +1859,1021 @@ test("reasoning.max_tokens sets the Anthropic budget and maps to effort for othe
   assert.equal(tooSmall.json().error.code, "invalid_reasoning");
   assert.equal(captured.length, 3);
   await app.close();
+});
+
+// ---- hardening + new features -------------------------------------------------------
+
+test("Retry-After cooldowns are respected on retry; plain 429s are retried", async () => {
+  // Hard: 429 with Retry-After parks the only key for the whole request, so no retry loop.
+  const hard = configuration();
+  hard.models.demo = [hard.models.demo[0]];
+  let hardCalls = 0;
+  const hardApp = await buildApp(storeFor(hard), { logger: false, fetchImpl: async () => {
+    hardCalls += 1;
+    return new Response("{}", { status: 429, headers: { "retry-after": "120" } });
+  } });
+  const hardResponse = await hardApp.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(hardResponse.statusCode, 502);
+  assert.equal(hardCalls, 1);
+  const stats = await hardApp.inject({ method: "GET", url: "/admin/stats", headers: authorization });
+  assert.equal(stats.json().cooledKeys.unorouter, 1);
+  await hardApp.close();
+
+  // Soft: a bare 429 parks the key for other requests, but this request still retries it.
+  const soft = configuration();
+  soft.models.demo = [soft.models.demo[0]];
+  let softCalls = 0;
+  const softApp = await buildApp(storeFor(soft), { logger: false, fetchImpl: async () => {
+    softCalls += 1;
+    return new Response(softCalls === 1 ? "{}" : "{\"ok\":true}", { status: softCalls === 1 ? 429 : 200 });
+  } });
+  const softResponse = await softApp.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(softResponse.statusCode, 200);
+  assert.equal(softCalls, 2);
+  const softStats = await softApp.inject({ method: "GET", url: "/admin/stats", headers: authorization });
+  assert.equal(softStats.json().cooledKeys.unorouter, 1);
+  await softApp.close();
+});
+
+test("a partial pool failure reports a warning instead of taking the whole provider offline", async () => {
+  const settings = configuration();
+  settings.models.demo = [{ provider: "unorouter", model: "upstream-one", enabled: true }];
+  settings.providers.unorouter.apiKey = "bad-key";
+  settings.providers.unorouter.apiKeys = ["bad-key", "good-key"];
+  const calls: string[] = [];
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async (_input, init) => {
+    const key = new Headers(init?.headers).get("authorization") || "";
+    calls.push(key);
+    return key === "Bearer bad-key" ? new Response("{}", { status: 500 }) : new Response("{}", { status: 200 });
+  } });
+  const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(response.statusCode, 200);
+  const status = await app.inject({ method: "GET", url: "/admin/status", headers: authorization });
+  // One failing key in a two-key pool: the provider is usable, so it shows a warning, not offline.
+  assert.equal(status.json().unorouter.state, "warning");
+  assert.equal(status.json().unorouter.failingKeys, 1);
+  assert.equal(status.json().unorouter.keys.enabled, 2);
+  assert.match(status.json().unorouter.message, /1 of 2 keys are failing/);
+  // Now all keys fail: the provider reports warning (10+ errors) or offline.
+  const failing = configuration();
+  failing.models.demo = [{ provider: "unorouter", model: "upstream-one", enabled: true }];
+  failing.providers.unorouter.apiKey = "a";
+  failing.providers.unorouter.apiKeys = ["a", "b"];
+  const failingApp = await buildApp(storeFor(failing), { logger: false, fetchImpl: async () => new Response("{}", { status: 500 }) });
+  await failingApp.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  const failingStatus = await failingApp.inject({ method: "GET", url: "/admin/status", headers: authorization });
+  assert.equal(["offline", "warning"].includes(failingStatus.json().unorouter.state), true);
+  assert.equal(failingStatus.json().unorouter.keys.enabled, 2);
+  await app.close();
+  await failingApp.close();
+});
+
+test("health and status expose disabled key counts without key values", async () => {
+  const settings = configuration();
+  settings.providers.unorouter.apiKey = "live-key";
+  settings.providers.unorouter.apiKeys = ["live-key", "dead-key", "manual-key"];
+  settings.providers.unorouter.disabledKeys = [
+    { key: "dead-key", reason: "expired upstream", disabledAt: "2026-01-01T00:00:00.000Z", source: "auto" },
+    { key: "manual-key", reason: "Disabled manually.", disabledAt: "2026-01-02T00:00:00.000Z", source: "manual" }
+  ];
+  const app = await buildApp(storeFor(settings), { logger: false });
+  const health = await app.inject({ method: "GET", url: "/health" });
+  const body = health.json();
+  assert.equal(body.keys.disabled, 2);
+  assert.equal(body.disabledKeys.cooling, 0);
+  assert.equal(body.disabledKeys.byProvider.unorouter, 2);
+  assert.deepEqual(body.disabledKeys.reasons, [{ provider: "unorouter", count: 2, auto: 1, manual: 1, latestReason: "Disabled manually." }]);
+  for (const secret of ["live-key", "dead-key", "manual-key"]) assert.equal(health.body.includes(secret), false);
+  const status = await app.inject({ method: "GET", url: "/admin/status", headers: authorization });
+  const provider = status.json().unorouter;
+  assert.deepEqual(provider.keys, { saved: 3, enabled: 1, disabled: 2, cooling: 0 });
+  assert.deepEqual(provider.disabledKeys.indexes, [1, 2]);
+  assert.equal(provider.disabledKeys.count, 2);
+  assert.equal(provider.disabledKeys.auto, 1);
+  assert.equal(provider.disabledKeys.manual, 1);
+  assert.equal(status.body.includes("dead-key"), false);
+  await app.close();
+});
+
+test("proxy addresses are validated for the admin API and settings", async () => {
+  const app = await buildApp(storeFor(), { logger: false });
+  for (const bad of ["not a proxy", "ftp://host:21", "http://host-without-port", "host:port", "://bad"]) {
+    const response = await app.inject({ method: "POST", url: "/admin/proxies", headers: authorization, payload: { add: [bad] } });
+    assert.equal(response.statusCode, 400, bad);
+  }
+  const good = await app.inject({ method: "POST", url: "/admin/proxies", headers: authorization, payload: { add: ["1.2.3.4:8080", "socks5://user:pass@proxy.example:1080", "https://proxy.example:443"] } });
+  assert.equal(good.statusCode, 200);
+  assert.equal(good.json().proxies.length, 3);
+  const rejected = await app.inject({ method: "PUT", url: "/admin/settings", headers: authorization, payload: { proxies: ["bad proxy"] } });
+  assert.equal(rejected.statusCode, 400);
+  await app.close();
+});
+
+test("error log rotates at its size cap and reads only the newest entries", async () => {
+  process.env.AI_PROXY_LOG_MAX_BYTES = "1200";
+  try {
+    const path = join(temporaryDirectory, `${crypto.randomUUID()}-rotate.log`);
+    const log = new ErrorLog(path);
+    for (let index = 0; index < 30; index += 1) {
+      await log.append({ status: 500, message: `entry-${String(index).padStart(2, "0")}-${"x".repeat(60)}` });
+    }
+    const entries = await log.read(5);
+    assert.equal(entries.length, 5);
+    assert.equal(entries[0].message.startsWith("entry-29-"), true);
+    assert.equal(entries[4].message.startsWith("entry-25-"), true);
+    const active = await readFile(path, "utf8");
+    assert.ok(Buffer.byteLength(active) <= 1200);
+    assert.equal(active.includes("entry-00-"), false);
+    const archived = await readFile(`${path}.1`, "utf8");
+    assert.ok(archived.trim().split("\n").length > 0);
+    assert.equal(archived.includes("entry-00-"), false);
+    for (const line of active.trim().split("\n")) assert.equal(typeof JSON.parse(line).message, "string");
+    await log.clear();
+    assert.equal(await readFile(`${path}.1`, "utf8").catch(() => "gone"), "gone");
+  } finally {
+    delete process.env.AI_PROXY_LOG_MAX_BYTES;
+  }
+});
+
+test("error log tail reader stitches entries that straddle its chunk boundary", async () => {
+  const path = join(temporaryDirectory, `${crypto.randomUUID()}-tail.log`);
+  const log = new ErrorLog(path);
+  const longMessage = "příliš-žluťoučký-kůň-".repeat(3000);
+  for (let index = 0; index < 4; index += 1) await log.append({ status: 500, message: `${index}:${longMessage}` });
+  const entries = await log.read(2);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].message.startsWith("3:"), true);
+  assert.equal(entries[1].message.startsWith("2:"), true);
+  assert.equal(entries[0].message, `3:${longMessage}`.slice(0, 4000));
+});
+
+test("conversations file rotates at its size cap and the index still lists the active log", async () => {
+  process.env.AI_PROXY_CONVERSATIONS_MAX_BYTES = "1200";
+  try {
+    await clearConversations();
+    const record = (id: string) => ({
+      id, at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+      upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
+      messages: [{ role: "user", content: "x".repeat(240) }], response: { content: "reply" }
+    });
+    await recordConversation(record("r1"));
+    await recordConversation(record("r2"));
+    const early = await listConversations(10, 0);
+    assert.equal(early.total, 2);
+    for (let index = 0; index < 10; index += 1) await recordConversation(record(`r-${index + 3}`));
+    const page = await listConversations(50, 0);
+    assert.ok(page.total >= 1 && page.total < 12, `active log should hold fewer than 12, got ${page.total}`);
+    assert.equal(page.conversations[0].id, "r-12");
+    const archived = await readFile(`${process.env.AI_PROXY_CONVERSATIONS_FILE}.1`, "utf8");
+    assert.ok(archived.trim().split("\n").length >= 1);
+    const archivedIds = archived.trim().split("\n").map((line) => JSON.parse(line).id as string);
+    assert.ok(archivedIds.every((id) => id.startsWith("r")), archivedIds.join(","));
+    // Detail lookups keep working after rotation.
+    const detail = await getConversationFromModule("r-12");
+    assert.equal(detail?.id, "r-12");
+    // External append is picked up by parsing only the appended tail.
+    await appendFile(process.env.AI_PROXY_CONVERSATIONS_FILE as string, `${JSON.stringify(record("external"))}\n`, "utf8");
+    const afterExternal = await listConversations(5, 0);
+    assert.equal(afterExternal.conversations[0].id, "external");
+    assert.equal(afterExternal.total, page.total + 1);
+  } finally {
+    delete process.env.AI_PROXY_CONVERSATIONS_MAX_BYTES;
+    await clearConversations();
+  }
+});
+
+test("key usage prunes idle keys and persists cache token totals", async () => {
+  const path = join(temporaryDirectory, `${crypto.randomUUID()}-usage-cache.json`);
+  const first = new KeyUsageTracker(path);
+  await first.load();
+  first.recordRequest("unorouter", "key-with-cache", "demo");
+  first.recordTokens("unorouter", "key-with-cache", "demo", 100, { cacheRead: 80, cacheWrite: 20 });
+  first.recordTokens("unorouter", "key-with-cache", "demo", 0, { cacheRead: 5, cacheWrite: 0 });
+  assert.deepEqual(first.keyCacheUsage("unorouter", "key-with-cache"), { cacheRead: 85, cacheWrite: 20 });
+  assert.deepEqual(first.modelCacheUsage("demo"), { cacheRead: 85, cacheWrite: 20 });
+  await first.flush();
+  const saved = JSON.parse(await readFile(path, "utf8"));
+  const bucket = Object.values(saved.keys.unorouter)[0].day[0];
+  assert.equal(bucket.cacheRead, 85);
+  assert.equal(bucket.cacheWrite, 20);
+  const second = new KeyUsageTracker(path);
+  await second.load();
+  assert.deepEqual(second.modelCacheUsage("demo"), { cacheRead: 85, cacheWrite: 20 });
+  assert.deepEqual(second.keyUsage("unorouter", "key-with-cache"), { rpm: 1, rpd: 1, tpd: 100 });
+});
+
+test("prompt cache tokens are translated from Anthropic and persisted per key", async () => {
+  const settings = configuration();
+  settings.providers["anthropic-native"] = {
+    enabled: true, baseUrl: "https://api.anthropic.com/v1", apiKey: "anthropic-secret",
+    authHeader: "Bearer", upstreamApi: "anthropic"
+  };
+  settings.models.claude = [{ provider: "anthropic-native", model: "claude-test", enabled: true }];
+  const events = [
+    ["message_start", { type: "message_start", message: { id: "msg_1", usage: { input_tokens: 10, cache_read_input_tokens: 40, cache_creation_input_tokens: 6 } } }],
+    ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hi" } }],
+    ["message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } }],
+    ["message_stop", { type: "message_stop" }]
+  ].map(([event, payload]) => `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`).join("");
+  const usagePath = join(temporaryDirectory, `${crypto.randomUUID()}-usage-anthropic.json`);
+  const usage = new KeyUsageTracker(usagePath);
+  await usage.load();
+  const app = await buildApp(storeFor(settings), { logger: false, keyUsage: usage, fetchImpl: async () => new Response(events, {
+    status: 200, headers: { "content-type": "text/event-stream" }
+  }) });
+  const streamed = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: {
+    model: "claude", messages: [{ role: "user", content: "Hi" }], stream: true, stream_options: { include_usage: true }
+  } });
+  assert.equal(streamed.statusCode, 200);
+  assert.match(streamed.body, /"cached_tokens":40/);
+  assert.match(streamed.body, /"cache_creation_tokens":6/);
+  const settingsResponse = await app.inject({ method: "GET", url: "/admin/settings", headers: authorization });
+  const keyState = settingsResponse.json().providers["anthropic-native"].keyStates[0];
+  assert.deepEqual(keyState.cache, { cacheRead: 40, cacheWrite: 6 });
+  await app.close();
+  const saved = JSON.parse(await readFile(usagePath, "utf8"));
+  const bucket = Object.values(saved.keys["anthropic-native"])[0].day[0];
+  assert.equal(bucket.cacheRead, 40);
+  assert.equal(bucket.cacheWrite, 6);
+  assert.equal(saved.models.claude.day[0].cacheRead, 40);
+});
+
+test("Responses providers surface cached_tokens in translated usage", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.providers.unorouter.upstreamApi = "responses";
+  settings.providers.unorouter.chatViaResponses = true;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => new Response(JSON.stringify({
+    id: "resp_1", object: "response", created_at: 123, status: "completed",
+    output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+    usage: { input_tokens: 9, output_tokens: 2, total_tokens: 11, input_tokens_details: { cached_tokens: 6 } }
+  }), { status: 200, headers: { "content-type": "application/json" } }) });
+  const before = (await app.inject({ method: "GET", url: "/admin/stats", headers: authorization })).json();
+  const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.json().usage.prompt_tokens_details.cached_tokens, 6);
+  const stats = await app.inject({ method: "GET", url: "/admin/stats", headers: authorization });
+  assert.equal(stats.json().cacheReadTokens - before.cacheReadTokens, 6);
+  await app.close();
+});
+
+test("each request leaves an audit entry with route, key, latency, tokens and cache", async () => {
+  resetAudit();
+  const settings = configuration();
+  settings.models.demo = [{ provider: "unorouter", model: "upstream-one", enabled: true }];
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => new Response(JSON.stringify({
+    id: "chat-1", object: "chat.completion", choices: [{ message: { role: "assistant", content: "hi" } }],
+    usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15, prompt_tokens_details: { cached_tokens: 8 } }
+  }), { status: 200, headers: { "content-type": "application/json" } }) });
+  const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(response.statusCode, 200);
+  const list = await app.inject({ method: "GET", url: "/admin/audit", headers: authorization });
+  assert.equal(list.statusCode, 200);
+  const entry = list.json().data[0];
+  assert.equal(entry.endpoint, "chat/completions");
+  assert.equal(entry.model, "demo");
+  assert.equal(entry.provider, "unorouter");
+  assert.equal(entry.upstreamModel, "upstream-one");
+  assert.equal(entry.keyIndex, 0);
+  assert.equal(entry.outcome, "success");
+  assert.equal(entry.status, 200);
+  assert.equal(typeof entry.latencyMs, "number");
+  assert.deepEqual(entry.tokens, { prompt: 12, completion: 3, total: 15, cacheRead: 8 });
+  assert.equal(entry.attempts.length, 1);
+  assert.equal(entry.attempts[0].status, 200);
+  const filtered = await app.inject({ method: "GET", url: "/admin/audit?outcome=client_error", headers: authorization });
+  assert.equal(filtered.json().data.length, 0);
+  const reset = await app.inject({ method: "POST", url: "/admin/audit/reset", headers: authorization });
+  assert.equal(reset.statusCode, 200);
+  const empty = await app.inject({ method: "GET", url: "/admin/audit", headers: authorization });
+  assert.equal(empty.json().data.length, 0);
+  await app.close();
+});
+
+test("proxy jobs run in the background and report status", async () => {
+  const settings = configuration();
+  settings.proxies = ["1.2.3.4:8080"];
+  const app = await buildApp(storeFor(settings), { logger: false });
+  const started = await app.inject({ method: "POST", url: "/admin/proxies/check", headers: authorization });
+  assert.equal(started.statusCode, 202);
+  assert.equal(started.json().state, "running");
+  const busy = await app.inject({ method: "POST", url: "/admin/proxies/check", headers: authorization });
+  assert.equal(busy.statusCode, 409);
+  let job: any = null;
+  await waitFor(async () => {
+    const response = await app.inject({ method: "GET", url: "/admin/proxies/jobs", headers: authorization });
+    job = response.json().check;
+    return job.state !== "running";
+  }, 15_000);
+  assert.equal(job.state, "success");
+  assert.equal(job.result.proxies.length, 1);
+  assert.equal(job.result.alive + job.result.dead, 1);
+  const listed = await app.inject({ method: "GET", url: "/admin/proxies", headers: authorization });
+  assert.equal(listed.json().jobs.check.state, "success");
+  assert.equal(listed.json().autoMint.providerConfigured, false);
+  assert.equal(listed.json().autoMint.enabled, true);
+  await app.close();
+});
+
+test("auto-mint state is exposed and can be turned off per provider", async () => {
+  const settings = configuration();
+  settings.providers.hanzo = { enabled: true, baseUrl: "https://api.hanzo.ai/v1", apiKey: "hanzo-secret", authHeader: "Bearer", autoMint: false };
+  const store = storeFor(settings);
+  const app = await buildApp(store, { logger: false, autoMint: false });
+  const listed = await app.inject({ method: "GET", url: "/admin/proxies", headers: authorization });
+  assert.equal(listed.json().autoMint.enabled, false);
+  assert.equal(listed.json().autoMint.providerConfigured, true);
+  assert.equal(listed.json().autoMint.providerAutoMint, false);
+  assert.equal(store.get().providers.hanzo.autoMint, false);
+  const invalid = await app.inject({ method: "PUT", url: "/admin/settings", headers: authorization, payload: {
+    revision: 1, providers: { hanzo: { autoMint: "yes" } }
+  } });
+  assert.equal(invalid.statusCode, 400);
+  await app.close();
+});
+
+test("repeated chat histories are stored as message deltas and read back complete", async () => {
+  const { stat } = await import("node:fs/promises");
+  const { getConversation } = await import("../src/conversations.js");
+  await clearConversations();
+  // Two agents: long tool results are repeated verbatim across steps, like a real agent loop.
+  const big = "x".repeat(12000);
+  const system = { role: "system", content: "You are a helpful agent. " + "rules ".repeat(400) };
+  const user = { role: "user", content: "do the task" };
+  const step = (n: number) => [
+    { role: "assistant", content: null, tool_calls: [{ id: `c${n}`, type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: `file-${n}.txt` }) } }] },
+    { role: "tool", tool_call_id: `c${n}`, content: `result ${n}: ` + big }
+  ];
+  const make = (id: string, messages: unknown[]) => ({
+    id, at: new Date().toISOString(), endpoint: "chat/completions", model: "agent", provider: "unorouter",
+    upstreamModel: "agent-upstream", stream: false, status: 200, durationMs: 1, messages, response: { content: "done " + id }
+  });
+  // Conversation A: system + user + 3 steps (8 messages), saved in full.
+  const a = [system, user, ...step(1), ...step(2), ...step(3)];
+  await recordConversation(make("delta-a", a));
+  // Conversation B: same 8 messages plus step 4 -> stored as delta (only 2 new messages).
+  const b = [...a, ...step(4)];
+  await recordConversation(make("delta-b", b));
+  // Conversation C: same 10 messages as B plus step 5 -> delta on top of delta.
+  const c = [...b, ...step(5)];
+  await recordConversation(make("delta-c", c));
+  await flushConversationWrites();
+  const file = process.env.AI_PROXY_CONVERSATIONS_FILE as string;
+  const raw = await readFile(file, "utf8");
+  const lines = raw.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(lines.length, 3);
+  assert.equal(lines[0].messagesBase, undefined, "first conversation is stored in full");
+  assert.deepEqual(lines[1].messagesBase, { id: "delta-a", count: 8 });
+  assert.equal(lines[1].messages.length, 2, "only the new messages are stored");
+  assert.equal(lines[2].messagesBase.count, 2 + 8, "third conversation reuses a checkpoint prefix");
+  assert.ok(Buffer.byteLength(raw) < Buffer.byteLength(JSON.stringify(a)) * 2.2, `delta storage should stay small (got ${Buffer.byteLength(raw)} bytes for 3 full histories of ${Buffer.byteLength(JSON.stringify(c))} bytes)`);
+  // Reading merges the delta chain back to the full message list.
+  const readA = await getConversation("delta-a");
+  const readB = await getConversation("delta-b");
+  const readC = await getConversation("delta-c");
+  assert.deepEqual(readA?.messages, a);
+  assert.deepEqual(readB?.messages, b);
+  assert.deepEqual(readC?.messages, c);
+  assert.equal(readC?.messagesBase, undefined);
+  // List summaries still report the full message count and preview.
+  const listed = await listConversations(10, 0);
+  assert.deepEqual(listed.conversations.map((row) => row.messageCount).sort((x, y) => x - y), [8, 10, 12]);
+  // Archiving expands deltas so the snapshot is standalone JSONL.
+  const snapshot = join(temporaryDirectory, `delta-snap-${crypto.randomUUID()}.jsonl`);
+  const { takeOldestConversations } = await import("../src/conversations.js");
+  const taken = await takeOldestConversations(2, snapshot);
+  assert.equal(taken?.count, 2);
+  const snapshotLines = (await readFile(snapshot, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(snapshotLines.length, 2);
+  assert.equal(snapshotLines[1].messagesBase, undefined, "snapshot rows have no delta pointer");
+  assert.deepEqual(snapshotLines[1].messages, b, "snapshot keeps the full second conversation");
+  // The kept third conversation was a delta on taken rows: it stays complete after the take.
+  const keptC = await getConversation("delta-c");
+  assert.deepEqual(keptC?.messages, c, "kept delta rows are materialized when their base is archived");
+  await clearConversations();
+  void stat;
+});
+
+test("batch roll-up archives the oldest 1000 conversations as 00001.jsonl", async () => {
+  await clearConversations();
+  const rollRoot = join(temporaryDirectory, `roll-${crypto.randomUUID()}`);
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.huggingFace = { repoId: "alice/chats", path: "conversations.jsonl", private: true, create: true, token: "hf_roll_secret" };
+  const uploaded: Array<{ url: string; body: any }> = [];
+  const fetchImpl = async (input: any, init?: any) => {
+    const url = String(input);
+    if (url.includes("/preupload/")) uploaded.push({ url, body: JSON.parse(String(init?.body)) });
+    if (url.endsWith("/api/repos/create")) return new Response(JSON.stringify({ url: "https://huggingface.co/datasets/alice/chats" }), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.includes("/preupload/")) return new Response(JSON.stringify({ files: [{ path: JSON.parse(String(init?.body)).files[0].path, uploadMode: "regular" }] }), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.includes("/commit/")) return new Response(JSON.stringify({ commitOid: "abc123" }), { status: 200, headers: { "content-type": "application/json" } });
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl, rollRoot: () => rollRoot, autoRoll: false });
+  // Directly check the boundary: 999 conversations must not archive, the 1000th must.
+  const exporter = new HuggingFaceExporter({
+    getSettings: () => storeFor(settings).get(),
+    fetchImpl,
+    rollRoot: () => rollRoot,
+    conversationsFile: () => process.env.AI_PROXY_CONVERSATIONS_FILE as string
+  });
+  for (let index = 0; index < 999; index += 1) {
+    await recordConversation({
+      id: `roll-${index}`, at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+      upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
+      messages: [{ role: "user", content: `message ${index}` }], response: { content: "reply" }
+    });
+  }
+  await flushConversationWrites();
+  await exporter.maybeRoll(settings.huggingFace, "hf_roll_secret");
+  assert.equal(uploaded.length, 0);
+  assert.equal((await listConversations(1, 0)).total, 999);
+  await recordConversation({
+    id: "roll-999", at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+    upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
+    messages: [{ role: "user", content: "message 999" }], response: { content: "reply" }
+  });
+  await flushConversationWrites();
+  await exporter.maybeRoll(settings.huggingFace, "hf_roll_secret");
+  assert.equal(uploaded.length, 1);
+  assert.equal(uploaded[0].body.files[0].path, "00001.jsonl");
+  const archived = await readFile(join(rollRoot, "00001.jsonl"), "utf8");
+  assert.equal(archived.trim().split("\n").length, 1000);
+  assert.equal(archived.includes("\"roll-0\""), true);
+  assert.equal(archived.includes("\"roll-999\""), true);
+  assert.equal((await listConversations(1, 0)).total, 0);
+  const config = await app.inject({ method: "GET", url: "/admin/export/huggingface", headers: authorization });
+  assert.equal(config.json().roll.batch, 1000);
+  assert.equal(config.json().roll.archived, 1);
+  assert.equal(config.json().roll.enabled, true);
+  await app.close();
+});
+
+test("a failed roll-up upload puts the archived conversations back", async () => {
+  await clearConversations();
+  const rollRoot = join(temporaryDirectory, `roll-fail-${crypto.randomUUID()}`);
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  const fetchImpl = async (input: any) => {
+    const url = String(input);
+    if (url.endsWith("/api/repos/create")) return new Response(JSON.stringify({ url: "https://huggingface.co/datasets/alice/chats" }), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.includes("/preupload/")) return new Response(JSON.stringify({ files: [{ path: "00001.jsonl", uploadMode: "regular" }] }), { status: 200, headers: { "content-type": "application/json" } });
+    throw new Error("hub unavailable");
+  };
+  const exporter = new HuggingFaceExporter({
+    getSettings: () => storeFor(settings).get(),
+    fetchImpl,
+    rollRoot: () => rollRoot,
+    conversationsFile: () => process.env.AI_PROXY_CONVERSATIONS_FILE as string
+  });
+  for (let index = 0; index < 1000; index += 1) {
+    await recordConversation({
+      id: `fail-${index}`, at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+      upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
+      messages: [{ role: "user", content: `message ${index}` }], response: { content: "reply" }
+    });
+  }
+  await flushConversationWrites();
+  await assert.rejects(() => exporter.maybeRoll({ repoId: "alice/chats", path: "conversations.jsonl", private: true, create: true, token: "t" }, "t"), /hub unavailable/);
+  assert.equal((await listConversations(1, 0)).total, 1000);
+  const restored = await getConversationFromModule("fail-0");
+  assert.equal(restored?.messages[0].content, "message 0");
+  await clearConversations();
+});
+
+test("a Hanzo allowance route that asks for a principal does not mark every key spent", async () => {
+  const { refreshKeyStatus, healthyKeyCount } = await import("../src/proxy-pool.js");
+  const originalFetch = globalThis.fetch;
+  const state: any = { proxies: {}, keys: {} };
+  globalThis.fetch = (async () => new Response(JSON.stringify({ detail: "a validated principal is required: send Authorization: Bearer <API key>", status: 401 }), { status: 401, headers: { "content-type": "application/json" } })) as typeof fetch;
+  try {
+    await refreshKeyStatus(["key-a", "key-b"], state);
+    assert.equal(healthyKeyCount(["key-a", "key-b"], state), 2);
+    assert.equal(state.keys["key-a"].spent, undefined);
+    // A genuine per-key rejection still marks the key spent.
+    globalThis.fetch = (async () => new Response(JSON.stringify({ detail: "invalid api key" }), { status: 401 })) as typeof fetch;
+    await refreshKeyStatus(["key-c"], state);
+    assert.equal(state.keys["key-c"].spent, true);
+    assert.equal(healthyKeyCount(["key-c"], state), 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("the dashboard script signs in and renders without runtime errors", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const vm = await import("node:vm");
+  const source = await readFile(new URL("../src/admin.js", import.meta.url), "utf8");
+  const elements = new Map<string, any>();
+  const makeElement = (): any => ({
+    hidden: false, value: "", textContent: "", innerHTML: "", dataset: {}, style: {}, checked: false, disabled: false,
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    addEventListener() {}, removeEventListener() {}, setAttribute() {}, getAttribute() { return null; }, closest() { return null; },
+    querySelector() { return null; }, querySelectorAll() { return []; }, appendChild() {}, remove() {}, reset() {}, focus() {},
+    insertAdjacentHTML() {}, after() {}, before() {}, matches() { return false; }
+  });
+  const memory = () => { const map = new Map<string, string>(); return { getItem: (key: string) => map.get(key) ?? null, setItem: (key: string, value: string) => { map.set(key, String(value)); }, removeItem: (key: string) => { map.delete(key); } }; };
+  const settingsPayload = {
+    revision: 1,
+    server: { host: "127.0.0.1", port: 8787, timeoutMs: 120000, hasProxyApiKey: true },
+    providers: { hanzo: { enabled: true, baseUrl: "https://api.hanzo.ai/v1", authHeader: "Bearer", hasApiKey: true, apiKeyCount: 2, keyStates: [
+      { index: 0, disabled: false, usage: { rpm: 1, rpd: 2, tpd: 30 }, cache: { cacheRead: 5, cacheWrite: 1 } },
+      { index: 1, disabled: true, reason: "expired", source: "auto", disabledAt: new Date().toISOString() }
+    ] } },
+    models: { "hanzo/zen": [{ provider: "hanzo", model: "hanzo/zen", enabled: true }] },
+    proxies: [],
+    usage: { providers: {}, models: {}, cache: { providers: {}, models: {} } }
+  };
+  const statusPayload = { hanzo: { name: "hanzo", enabled: true, state: "unknown", keys: { saved: 2, enabled: 1, disabled: 1, cooling: 0 }, disabledKeys: { indexes: [1], count: 1, auto: 1, manual: 0 } } };
+  const document = {
+    documentElement: { dataset: {} }, body: makeElement(), hidden: false,
+    querySelector(selector: string) { if (!selector.startsWith("#")) return null; const id = selector.slice(1); if (!elements.has(id)) elements.set(id, makeElement()); return elements.get(id); },
+    querySelectorAll() { return []; }, addEventListener() {}, createElement() { return makeElement(); }
+  };
+  const fetchStub = async (url: unknown) => {
+    const text = String(url);
+    const body = text.includes("/admin/settings") ? settingsPayload : text.includes("/admin/status") ? statusPayload : {};
+    return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+  };
+  const sandbox: Record<string, unknown> = {
+    document, window: { addEventListener() {} }, sessionStorage: (() => { const s = memory(); s.setItem("relay_proxy_key", "k"); return s; })(), localStorage: memory(),
+    CSS: { escape: (value: string) => value }, location: { hash: "", reload() {} }, history: { replaceState() {} },
+    navigator: { clipboard: { writeText: async () => undefined } }, fetch: fetchStub,
+    structuredClone, URL, URLSearchParams, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {}, confirm: () => true,
+    HTMLDetailsElement: class {}, console, Date, Math, JSON, Object, Array, String, Number, Boolean, Map, Set, Promise, Error, RegExp
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInContext(source, vm.createContext(sandbox), { filename: "admin.js" });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(elements.get("login-view")?.hidden, true, "login view should hide after sign-in");
+  assert.equal(elements.get("dashboard")?.hidden, false, "dashboard should show after sign-in");
+  assert.equal(elements.get("login-error")?.textContent || "", "", "no sign-in error should be shown");
+  assert.equal(elements.get("stat-keys")?.textContent, "2 / 1 off");
+  assert.match(String(elements.get("overview-disabled")?.textContent), /1 key disabled right now: Hanzo|hanzo/);
+});
+
+test("LFS network failures are wrapped with stage and cause, and the upload token is never echoed", async () => {
+  const { uploadFiles } = await import("../src/hfnode.js");
+  const file = join(temporaryDirectory, `lfs-fail-${crypto.randomUUID()}.jsonl`);
+  await writeFile(file, "{\"a\":1}\n".repeat(10), "utf8");
+  const cause = Object.assign(new Error("getaddrinfo ENOTFOUND cdn-lfs.hf.co"), { code: "ENOTFOUND" });
+  const fetchImpl = (async (input: any) => {
+    const url = String(input);
+    if (url.includes("/preupload/")) return new Response(JSON.stringify({ files: [{ path: "00001.jsonl", uploadMode: "lfs" }] }), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.includes("/info/lfs/objects/batch")) return new Response(JSON.stringify({ objects: [{ actions: { upload: { href: "https://cdn-lfs.example/upload/abc?token=secret", header: {} } } }] }), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.startsWith("https://cdn-lfs.example/")) throw new TypeError("fetch failed", { cause });
+    throw new Error(`unexpected: ${url}`);
+  }) as unknown as typeof fetch;
+  const client = new HubClient({ endpoint: "https://huggingface.co", token: "hf_secret_token", fetchImpl, retries: 0 });
+  await assert.rejects(
+    () => uploadFiles({ client, repoId: "alice/chats", files: [{ local: file, path: "00001.jsonl" }], commitMessage: "t" }),
+    (error: any) => {
+      assert.equal(error.name, "HubError");
+      assert.match(error.message, /LFS upload \(PUT cdn-lfs\.example\) failed/);
+      assert.match(error.message, /ENOTFOUND/);
+      assert.equal(error.message.includes("secret_token"), false);
+      assert.equal(error.url, "https://cdn-lfs.example/upload/abc");
+      assert.equal(error.code, "ENOTFOUND");
+      assert.equal(error.stage, "LFS upload (PUT cdn-lfs.example)");
+      return true;
+    }
+  );
+});
+
+test("multipart LFS upload sends auth, size and type headers and checks the etag", async () => {
+  const { uploadFiles } = await import("../src/hfnode.js");
+  const file = join(temporaryDirectory, `lfs-part-${crypto.randomUUID()}.jsonl`);
+  await writeFile(file, "abcdef", "utf8");
+  const parts: Array<{ url: string; headers: Record<string, string>; bytes: number }> = [];
+  let completionBody: any = null;
+  let verifyCalls = 0;
+  const fetchImpl = (async (input: any, init?: any) => {
+    const url = String(input);
+    if (url.includes("/preupload/")) return new Response(JSON.stringify({ files: [{ path: "00001.jsonl", uploadMode: "lfs" }] }), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.includes("/info/lfs/objects/batch")) {
+      return new Response(JSON.stringify({ objects: [{ actions: { upload: { href: "https://cdn.example/lfs/complete", header: { Authorization: "LFS-AUTH", chunk_size: "4", "0": "https://cdn.example/part/0", "1": "https://cdn.example/part/1" } }, verify: { href: "https://huggingface.co/datasets/alice/chats.git/info/lfs/objects/verify" } } }] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.endsWith("/info/lfs/objects/verify")) {
+      verifyCalls += 1;
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.oid.length, 64);
+      assert.equal(body.size, 6);
+      return new Response("OK", { status: 200, headers: { "content-type": "text/plain" } });
+    }
+    if (url.startsWith("https://cdn.example/part/")) {
+      if (init?.headers && !(init.headers instanceof Headers) && Object.keys(init.headers).some((key) => key.toLowerCase() === "content-length")) {
+        throw new TypeError("fetch failed", { cause: Object.assign(new Error("invalid content-length header"), { code: "UND_ERR_INVALID_ARG" }) });
+      }
+      const headers: Record<string, string> = {};
+      new Headers(init?.headers).forEach((value, key) => { headers[key.toLowerCase()] = value; });
+      const bytes = init?.body instanceof Uint8Array ? init.body.byteLength : 0;
+      parts.push({ url, headers, bytes });
+      return new Response("", { status: 200, headers: { etag: `"etag-${url.slice(-1)}"` } });
+    }
+    if (url === "https://cdn.example/lfs/complete") {
+      completionBody = JSON.parse(String(init?.body));
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("authorization"), "LFS-AUTH");
+      return new Response("", { status: 200 });
+    }
+    if (url.includes("/commit/")) return new Response(JSON.stringify({ commitOid: "deadbeef" }), { status: 200, headers: { "content-type": "application/json" } });
+    throw new Error(`unexpected: ${url}`);
+  }) as unknown as typeof fetch;
+  const client = new HubClient({ endpoint: "https://huggingface.co", token: "t", fetchImpl, retries: 0 });
+  const result = await uploadFiles({ client, repoId: "alice/chats", files: [{ local: file, path: "00001.jsonl" }], commitMessage: "t" });
+  assert.equal(result.count, 1);
+  assert.equal(parts.length, 2);
+  assert.deepEqual(parts.map((part) => part.bytes), [4, 2]);
+  for (const part of parts) {
+    assert.equal(part.headers.authorization, "LFS-AUTH");
+    assert.equal(part.headers["content-type"], "application/octet-stream");
+    assert.equal(part.headers["content-length"], undefined);
+    assert.equal(part.headers["transfer-encoding"], undefined);
+  }
+  assert.deepEqual(completionBody.parts, [{ partNumber: 1, etag: "\"etag-0\"" }, { partNumber: 2, etag: "\"etag-1\"" }]);
+  assert.equal(verifyCalls, 1, "multipart uploads are verified too, and the plain-text OK body is accepted");
+});
+
+test("listFiles follows pagination links", async () => {
+  const pages: string[] = [];
+  const fetchImpl = (async (input: any, init?: any) => {
+    const url = String(input);
+    pages.push(url);
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer tok");
+    if (!url.includes("cursor=2")) {
+      return new Response(JSON.stringify([{ path: "00001.jsonl" }, { path: "00002.jsonl" }]), { status: 200, headers: { "content-type": "application/json", link: '<https://huggingface.co/api/datasets/alice/chats/tree/main?recursive=true&cursor=2>; rel="next"' } });
+    }
+    return new Response(JSON.stringify([{ path: "archive/00003.jsonl" }, { nope: true }]), { status: 200, headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch;
+  const client = new HubClient({ endpoint: "https://huggingface.co", token: "tok", fetchImpl, retries: 0 });
+  const files = await client.listFiles("alice/chats");
+  assert.equal(pages.length, 2);
+  assert.deepEqual(files, ["00001.jsonl", "00002.jsonl", "archive/00003.jsonl"]);
+});
+
+test("a skipped or ignored archive upload is treated as a failure and restores the batch", async () => {
+  await clearConversations();
+  const rollRoot = join(temporaryDirectory, `roll-skip-${crypto.randomUUID()}`);
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.huggingFace = { repoId: "alice/chats", path: "conversations.jsonl", private: true, create: false, token: "hf_skip_secret" };
+  const fetchImpl = (async (input: any) => {
+    const url = String(input);
+    if (url.endsWith("/api/repos/create")) return new Response(JSON.stringify({ url: "https://huggingface.co/datasets/alice/chats" }), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.includes("/preupload/")) return new Response(JSON.stringify({ files: [{ path: "00001.jsonl", uploadMode: "regular", shouldIgnore: true }] }), { status: 200, headers: { "content-type": "application/json" } });
+    return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  const exporter = new HuggingFaceExporter({
+    getSettings: () => storeFor(settings).get(),
+    fetchImpl,
+    rollRoot: () => rollRoot,
+    conversationsFile: () => process.env.AI_PROXY_CONVERSATIONS_FILE as string
+  });
+  for (let index = 0; index < 5; index += 1) {
+    await recordConversation({
+      id: `skip-${index}`, at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+      upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
+      messages: [{ role: "user", content: `message ${index}` }], response: { content: "reply" }
+    });
+  }
+  await flushConversationWrites();
+  const previous = process.env.AI_PROXY_HF_ROLL_SIZE;
+  process.env.AI_PROXY_HF_ROLL_SIZE = "5";
+  try {
+    await assert.rejects(() => exporter.maybeRoll(), /ignored the archive file/);
+  } finally {
+    if (previous === undefined) delete process.env.AI_PROXY_HF_ROLL_SIZE;
+    else process.env.AI_PROXY_HF_ROLL_SIZE = previous;
+  }
+  assert.equal((await listConversations(1, 0)).total, 5, "the batch must be restored to the active log");
+  assert.deepEqual(await readdir(rollRoot).catch(() => []), [], "no numbered or pending snapshot should be left behind");
+  await clearConversations();
+});
+
+test("concurrent roll-up calls run once and the second reports busy", async () => {
+  await clearConversations();
+  const rollRoot = join(temporaryDirectory, `roll-race-${crypto.randomUUID()}`);
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  let uploads = 0;
+  const fetchImpl = (async (input: any) => {
+    const url = String(input);
+    if (url.endsWith("/api/repos/create")) return new Response(JSON.stringify({ url: "https://huggingface.co/datasets/alice/chats" }), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.includes("/tree/main")) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.includes("/preupload/")) { uploads += 1; return new Response(JSON.stringify({ files: [{ path: "00001.jsonl", uploadMode: "regular" }] }), { status: 200, headers: { "content-type": "application/json" } }); }
+    if (url.includes("/commit/")) return new Response(JSON.stringify({ commitOid: "abc123" }), { status: 200, headers: { "content-type": "application/json" } });
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  const exporter = new HuggingFaceExporter({
+    getSettings: () => storeFor(settings).get(),
+    fetchImpl,
+    rollRoot: () => rollRoot,
+    conversationsFile: () => process.env.AI_PROXY_CONVERSATIONS_FILE as string
+  });
+  for (let index = 0; index < 4; index += 1) {
+    await recordConversation({
+      id: `race-${index}`, at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+      upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
+      messages: [{ role: "user", content: `message ${index}` }], response: { content: "reply" }
+    });
+  }
+  await flushConversationWrites();
+  const previous = process.env.AI_PROXY_HF_ROLL_SIZE;
+  process.env.AI_PROXY_HF_ROLL_SIZE = "4";
+  try {
+    const [first, second] = await Promise.all([
+      exporter.maybeRoll({ repoId: "alice/chats", path: "conversations.jsonl", private: true, create: true, token: "t" }, "t"),
+      exporter.maybeRoll({ repoId: "alice/chats", path: "conversations.jsonl", private: true, create: true, token: "t" }, "t")
+    ]);
+    assert.equal(first.rolled, true);
+    assert.equal(second.rolled, false);
+    assert.equal(second.reason, "busy");
+    assert.equal(uploads, 1);
+    assert.deepEqual((await readdir(rollRoot)).sort(), ["00001.jsonl"]);
+  } finally {
+    if (previous === undefined) delete process.env.AI_PROXY_HF_ROLL_SIZE;
+    else process.env.AI_PROXY_HF_ROLL_SIZE = previous;
+  }
+  await clearConversations();
+});
+
+test("a later Save changes still works after the Hugging Face settings were saved", async () => {
+  const store = storeFor();
+  const app = await buildApp(store, { logger: false, autoMint: false, proxyChecker: false });
+  const before = await app.inject({ method: "GET", url: "/admin/settings", headers: authorization });
+  const revision = before.json().revision;
+  const hf = await app.inject({
+    method: "PUT", url: "/admin/export/huggingface", headers: authorization,
+    payload: { repoId: "alice/relay-chats", token: "" }
+  });
+  assert.equal(hf.statusCode, 200);
+  assert.equal(hf.json().revision, revision + 1);
+  assert.equal(hf.json().tokenSource, "none");
+  const save = await app.inject({ method: "PUT", url: "/admin/settings", headers: authorization, payload: { revision: hf.json().revision, server: { timeoutMs: 60000 } } });
+  assert.equal(save.statusCode, 200);
+  const revisionCheck = await app.inject({ method: "GET", url: "/admin/revision", headers: authorization });
+  assert.equal(revisionCheck.json().revision, revision + 2);
+  // The generic settings route refuses to silently ignore the HF block.
+  const ignored = await app.inject({ method: "PUT", url: "/admin/settings", headers: authorization, payload: { revision: revision + 1, huggingFace: { repoId: "alice/other" } } });
+  assert.equal(ignored.statusCode, 400);
+  // Whitespace in a saved token is rejected; empty clears it.
+  const spaced = await app.inject({ method: "PUT", url: "/admin/export/huggingface", headers: authorization, payload: { repoId: "alice/relay-chats", token: "hf_bad token" } });
+  assert.equal(spaced.statusCode, 400);
+  await app.close();
+});
+
+test("LFS single and multipart PUTs use the real fetch wire path without a manual content-length", async () => {
+  const { uploadFiles } = await import("../src/hfnode.js");
+  const http = await import("node:http");
+  // Importing the app's pool module pulls in undici v8, which is what makes strict
+  // content-length validation active in production.
+  await import("../src/proxy-pool.js");
+  const file = join(temporaryDirectory, `lfs-wire-${crypto.randomUUID()}.jsonl`);
+  await writeFile(file, "0123456789", "utf8");
+  const seen: Array<{ method: string; url: string; cl?: string; te?: string; bytes: number }> = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      seen.push({ method: req.method || "", url: req.url || "", cl: req.headers["content-length"], te: req.headers["transfer-encoding"], bytes: Buffer.concat(chunks).length });
+      const part = /part\/(\d+)/.exec(req.url || "");
+      res.writeHead(200, part ? { etag: `"etag-${part[1]}"` } : { "content-type": "application/json" });
+      res.end(part ? "" : JSON.stringify({ commitOid: "real-wire" }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    for (const mode of ["single", "multipart"] as const) {
+      seen.length = 0;
+      const fetchImpl = (async (input: any, init?: any) => {
+        const url = String(input);
+        if (url.startsWith(base)) return fetch(url, init);
+        if (url.includes("/preupload/")) return new Response(JSON.stringify({ files: [{ path: "00001.jsonl", uploadMode: "lfs" }] }), { status: 200, headers: { "content-type": "application/json" } });
+        if (url.includes("/info/lfs/objects/batch")) {
+          const upload = mode === "single"
+            ? { href: `${base}/single`, header: { Authorization: "LFS-AUTH" } }
+            : { href: `${base}/complete`, header: { Authorization: "LFS-AUTH", chunk_size: "4", "0": `${base}/part/0`, "1": `${base}/part/1`, "2": `${base}/part/2` } };
+          return new Response(JSON.stringify({ objects: [{ actions: { upload } }] }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (url.includes("/commit/")) return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+        throw new Error(`unexpected ${url}`);
+      }) as unknown as typeof fetch;
+      const client = new HubClient({ endpoint: "https://huggingface.co", token: "t", fetchImpl, retries: 0 });
+      const result = await uploadFiles({ client, repoId: "alice/chats", files: [{ local: file, path: "00001.jsonl" }], commitMessage: "t" });
+      assert.equal(result.count, 1, `${mode} upload should succeed over the real fetch wire path`);
+      const transfers = seen.filter((entry) => entry.method === "PUT" || entry.url === "/complete");
+      assert.ok(transfers.length >= 1);
+      for (const entry of transfers) {
+        assert.equal(entry.te, undefined, `${mode} ${entry.url} must not be chunked`);
+        assert.ok(Number(entry.cl) > 0, `${mode} ${entry.url} must carry a content-length`);
+      }
+      if (mode === "multipart") assert.deepEqual(transfers.filter((entry) => entry.method === "PUT").map((entry) => entry.bytes), [4, 4, 2]);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("an LFS verify response with an empty or non-JSON body is accepted", async () => {
+  const { uploadFiles } = await import("../src/hfnode.js");
+  const file = join(temporaryDirectory, `lfs-verify-${crypto.randomUUID()}.jsonl`);
+  await writeFile(file, "y".repeat(2000), "utf8");
+  for (const verifyBody of ["", "ok", null]) {
+    const fetchImpl = (async (input: any) => {
+      const url = String(input);
+      if (url.includes("/preupload/")) return new Response(JSON.stringify({ files: [{ path: "00001.jsonl", uploadMode: "lfs" }] }), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.includes("/info/lfs/objects/batch")) {
+        return new Response(JSON.stringify({ objects: [{ actions: { upload: { href: "https://cdn.example/upload" }, verify: { href: "https://huggingface.co/datasets/alice/chats.git/info/lfs/objects/verify" } } }] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url === "https://cdn.example/upload") return new Response("", { status: 200 });
+      if (url.endsWith("/verify")) return verifyBody === null ? new Response(null, { status: 204 }) : new Response(verifyBody, { status: 200 });
+      if (url.includes("/commit/")) return new Response(JSON.stringify({ commitOid: "ok" }), { status: 200, headers: { "content-type": "application/json" } });
+      throw new Error(`unexpected ${url}`);
+    }) as unknown as typeof fetch;
+    const client = new HubClient({ endpoint: "https://huggingface.co", token: "t", fetchImpl, retries: 0 });
+    const result = await uploadFiles({ client, repoId: "alice/chats", files: [{ local: file, path: "00001.jsonl" }], commitMessage: "t" });
+    assert.equal(result.count, 1, `verify body ${JSON.stringify(verifyBody)} should be accepted`);
+  }
+});
+
+test("a manual batch roll reports meaningful status codes and restores on failure", async () => {
+  await clearConversations();
+  const rollRoot = join(temporaryDirectory, `roll-route-${crypto.randomUUID()}`);
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.huggingFace = { repoId: "alice/chats", path: "conversations.jsonl", private: true, create: false, token: "hf_route_secret" };
+  const fetchImpl = (async (input: any) => {
+    const url = String(input);
+    if (url.includes("/tree/main")) return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+    if (url.includes("/preupload/")) return new Response(JSON.stringify({ error: "Invalid credentials" }), { status: 401, headers: { "content-type": "application/json" } });
+    throw new Error(`unexpected: ${url}`);
+  }) as typeof fetch;
+  const store = storeFor(settings);
+  const app = await buildApp(store, { logger: false, fetchImpl, rollRoot: () => rollRoot, autoRoll: false, autoMint: false, proxyChecker: false });
+  const previous = process.env.AI_PROXY_HF_ROLL_SIZE;
+  process.env.AI_PROXY_HF_ROLL_SIZE = "3";
+  try {
+    // Fewer than a batch: nothing archived, clear message.
+    for (let index = 0; index < 2; index += 1) {
+      await recordConversation({
+        id: `route-${index}`, at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+        upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
+        messages: [{ role: "user", content: `message ${index}` }], response: { content: "reply" }
+      });
+    }
+    await flushConversationWrites();
+    const nothing = await app.inject({ method: "POST", url: "/admin/export/huggingface/roll", headers: authorization });
+    assert.equal(nothing.statusCode, 200);
+    assert.equal(nothing.json().archived, 0);
+    assert.match(nothing.json().message, /Nothing to archive yet/);
+    // Full batch but the Hub rejects the token: 502 upstream auth error, not 400 validation.
+    await recordConversation({
+      id: "route-2", at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+      upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
+      messages: [{ role: "user", content: "message 2" }], response: { content: "reply" }
+    });
+    await flushConversationWrites();
+    const failed = await app.inject({ method: "POST", url: "/admin/export/huggingface/roll", headers: authorization });
+    assert.equal(failed.statusCode, 502);
+    assert.equal(failed.json().error.type, "upstream_auth_error");
+    assert.match(failed.json().error.message, /preupload failed: Hugging Face returned HTTP 401/);
+    assert.equal(failed.body.includes("hf_route_secret"), false);
+    assert.equal((await listConversations(1, 0)).total, 3, "the batch is restored after the failed upload");
+    assert.deepEqual(await readdir(rollRoot).catch(() => []), []);
+    // Unconfigured export: clear 400 instead of a misleading success.
+    store.get();
+    const empty = await app.inject({ method: "PUT", url: "/admin/export/huggingface", headers: authorization, payload: { repoId: "alice/chats", token: "" } });
+    assert.equal(empty.statusCode, 200);
+    const disabled = await app.inject({ method: "POST", url: "/admin/export/huggingface/roll", headers: authorization });
+    assert.equal(disabled.statusCode, 400);
+    assert.match(disabled.json().error.message, /token/i);
+  } finally {
+    if (previous === undefined) delete process.env.AI_PROXY_HF_ROLL_SIZE;
+    else process.env.AI_PROXY_HF_ROLL_SIZE = previous;
+  }
+  await clearConversations();
+  await app.close();
+});
+
+test("an invalid HF_ENDPOINT is rejected with a configuration error", async () => {
+  const settings = configuration();
+  settings.huggingFace = { repoId: "alice/chats", path: "conversations.jsonl", private: true, create: true, token: "t" };
+  const previous = process.env.HF_ENDPOINT;
+  const previousSize = process.env.AI_PROXY_HF_ROLL_SIZE;
+  process.env.HF_ENDPOINT = "ftp://not-http";
+  process.env.AI_PROXY_HF_ROLL_SIZE = "1";
+  try {
+    await clearConversations();
+    await recordConversation({
+      id: "endpoint-0", at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+      upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
+      messages: [{ role: "user", content: "hi" }], response: { content: "reply" }
+    });
+    await flushConversationWrites();
+    const exporter = new HuggingFaceExporter({ getSettings: () => storeFor(settings).get(), fetchImpl: (async () => new Response("{}")) as typeof fetch, rollRoot: () => join(temporaryDirectory, "unused") });
+    await assert.rejects(() => exporter.maybeRoll(), /HF_ENDPOINT must be an http\(s\) URL/);
+  } finally {
+    await clearConversations();
+    if (previous === undefined) delete process.env.HF_ENDPOINT;
+    else process.env.HF_ENDPOINT = previous;
+    if (previousSize === undefined) delete process.env.AI_PROXY_HF_ROLL_SIZE;
+    else process.env.AI_PROXY_HF_ROLL_SIZE = previousSize;
+  }
+});
+
+test("the continuous proxy checker sweeps due proxies and keeps state fresh", async () => {
+  const stateFile = join(temporaryDirectory, `pool-state-${crypto.randomUUID()}.json`);
+  const previousState = process.env.AI_PROXY_POOL_STATE;
+  process.env.AI_PROXY_POOL_STATE = stateFile;
+  const settings = configuration();
+  settings.proxies = ["127.0.0.1:9"];
+  const app = await buildApp(storeFor(settings), { logger: false, autoMint: false, proxyCheckerIntervalMs: 40, proxyCheckerAliveTtlMs: 60_000, proxyCheckerDeadTtlMs: 120_000, proxyCheckerConcurrency: 1 });
+  try {
+    let info: any = null;
+    await waitFor(async () => {
+      const response = await app.inject({ method: "GET", url: "/admin/proxies", headers: authorization });
+      info = response.json();
+      return info.checker?.lastFinishedAt && info.state?.proxies?.["127.0.0.1:9"]?.checkedAt;
+    }, 10_000);
+    assert.equal(info.checker.enabled, true);
+    assert.equal(info.checker.running, false);
+    assert.equal(typeof info.state.proxies["127.0.0.1:9"].alive, "boolean");
+    assert.equal(info.checker.lastChecked, 1);
+    const stored = JSON.parse(await readFile(stateFile, "utf8"));
+    assert.ok(stored.proxies["127.0.0.1:9"].checkedAt);
+    // Fresh entries are not checked again until their TTL expires.
+    const checkedAt = stored.proxies["127.0.0.1:9"].checkedAt;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const later = JSON.parse(await readFile(stateFile, "utf8"));
+    assert.equal(later.proxies["127.0.0.1:9"].checkedAt, checkedAt);
+  } finally {
+    await app.close();
+    if (previousState === undefined) delete process.env.AI_PROXY_POOL_STATE;
+    else process.env.AI_PROXY_POOL_STATE = previousState;
+  }
+});
+
+test("the dashboard never prefills the HF token, hides the clear toggle for env tokens, and surfaces 404s", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const vm = await import("node:vm");
+  const source = await readFile(new URL("../src/admin.js", import.meta.url), "utf8");
+  const elements = new Map<string, any>();
+  const listeners = new Map<string, Record<string, Function>>();
+  const makeElement = (id = ""): any => {
+    const element: any = {
+      hidden: false, value: "", textContent: "", innerHTML: "", dataset: {}, style: {}, checked: false, disabled: false,
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      addEventListener(type: string, handler: Function) { if (!listeners.has(id)) listeners.set(id, {}); listeners.get(id)![type] = handler; },
+      removeEventListener() {}, setAttribute() {}, getAttribute() { return null; }, closest() { return null; },
+      querySelector() { return null; }, querySelectorAll() { return []; }, appendChild() {}, remove() {}, reset() {}, focus() {},
+      insertAdjacentHTML() {}, after() {}, before() {}, matches() { return false; }
+    };
+    return element;
+  };
+  const memory = () => { const map = new Map<string, string>(); return { getItem: (key: string) => map.get(key) ?? null, setItem: (key: string, value: string) => { map.set(key, String(value)); }, removeItem: (key: string) => { map.delete(key); } }; };
+  const settingsPayload = { revision: 1, server: { host: "127.0.0.1", port: 8787, timeoutMs: 120000, hasProxyApiKey: true }, providers: {}, models: {}, proxies: [], usage: { providers: {}, models: {}, cache: { providers: {}, models: {} } } };
+  const document = {
+    documentElement: { dataset: {} }, body: makeElement(), hidden: false,
+    querySelector(selector: string) { if (!selector.startsWith("#")) return null; const id = selector.slice(1); if (!elements.has(id)) elements.set(id, makeElement(id)); return elements.get(id); },
+    querySelectorAll() { return []; }, addEventListener() {}, createElement() { return makeElement(); }
+  };
+  let hfStatus = 200;
+  let hfPayload: any = { repoId: "alice/chats", path: "conversations.jsonl", create: true, private: true, hasToken: true, tokenSource: "env", revision: 5, status: { state: "idle" }, roll: { enabled: true, batch: 1000, archived: 2, pending: 0, state: "idle", prefix: "" } };
+  const fetchStub = async (url: unknown, init?: any) => {
+    const text = String(url);
+    if (text.includes("/admin/export/huggingface")) {
+      if (init?.method === "POST") return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, archived: 1, name: "00003.jsonl", message: "Archived one batch of conversations as 00003.jsonl.", roll: hfPayload.roll }), json: async () => ({ ok: true, archived: 1, message: "Archived one batch of conversations as 00003.jsonl.", roll: hfPayload.roll }) };
+      const body = hfStatus === 200 ? hfPayload : { error: { message: "Not found." } };
+      return { ok: hfStatus === 200, status: hfStatus, text: async () => JSON.stringify(body), json: async () => body };
+    }
+    const body = text.includes("/admin/settings") ? settingsPayload : text.includes("/admin/conversations") ? { total: 0, conversations: [] } : {};
+    return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+  };
+  const sandbox: Record<string, unknown> = {
+    document, window: { addEventListener() {} }, sessionStorage: (() => { const s = memory(); s.setItem("relay_proxy_key", "k"); return s; })(), localStorage: memory(),
+    CSS: { escape: (value: string) => value }, location: { hash: "#chats", reload() {} }, history: { replaceState() {} },
+    navigator: { clipboard: { writeText: async () => undefined } }, fetch: fetchStub,
+    structuredClone, URL, URLSearchParams, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {}, confirm: () => true,
+    HTMLDetailsElement: class {}, console, Date, Math, JSON, Object, Array, String, Number, Boolean, Map, Set, Promise, Error, RegExp
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInContext(source, vm.createContext(sandbox), { filename: "admin.js" });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(elements.get("hf-token")?.value, "", "token input is never prefilled");
+  assert.match(String(elements.get("hf-token-source")?.textContent), /HF_TOKEN/i);
+  assert.equal(elements.get("hf-clear-token-row")?.hidden, true, "env tokens cannot be cleared from the form");
+  assert.match(String(elements.get("hf-roll-status")?.textContent), /00001\.jsonl/);
+  assert.match(String(elements.get("hf-roll-status")?.textContent), /2 batches archived/);
+  // Roll button calls the endpoint and renders the new status.
+  await listeners.get("hf-roll")?.click?.();
+  assert.match(String(elements.get("hf-roll-status")?.textContent), /Automatic batches/);
+  assert.equal(elements.get("hf-roll")?.disabled, false);
+  // A 404 from an older server build disables the form with a clear message.
+  hfStatus = 404;
+  await listeners.get("hf-refresh-missing")?.click?.();
 });

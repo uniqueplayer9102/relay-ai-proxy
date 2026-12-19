@@ -12,6 +12,17 @@ function array(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
+function cachedDetails(usage: JsonObject): JsonObject {
+  const details = object(usage.input_tokens_details) ?? object(usage.prompt_tokens_details) ?? {};
+  const read = positiveInteger(details.cached_tokens) ?? 0;
+  const write = positiveInteger(details.cache_creation_tokens) ?? positiveInteger(usage.cache_creation_input_tokens) ?? 0;
+  return read || write ? { prompt_tokens_details: { cached_tokens: read, cache_creation_tokens: write } } : {};
+}
+
+function positiveInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
+}
+
 function textOf(value: unknown): string {
   if (typeof value === "string") return value;
   return array(value).map((part) => {
@@ -174,7 +185,12 @@ export function fromResponsesResponse(response: JsonObject, publicModel: string,
       finish_reason: finish,
       logprobs: null
     }],
-    usage: { prompt_tokens: prompt, completion_tokens: completion, total_tokens: typeof usage.total_tokens === "number" ? usage.total_tokens : prompt + completion }
+    usage: {
+      prompt_tokens: prompt,
+      completion_tokens: completion,
+      total_tokens: typeof usage.total_tokens === "number" ? usage.total_tokens : prompt + completion,
+      ...cachedDetails(usage)
+    }
   };
 }
 
@@ -191,6 +207,7 @@ export class ResponsesStreamTranslator extends Transform {
   private readonly tools = new Map<string, number>();
   private promptTokens = 0;
   private completionTokens = 0;
+  private cachedDetails: JsonObject = {};
 
   constructor(private readonly publicModel: string, private readonly includeUsage = false, private readonly includeReasoning = true) {
     super();
@@ -214,11 +231,12 @@ export class ResponsesStreamTranslator extends Transform {
     const usage = object(response.usage) ?? {};
     this.promptTokens = typeof usage.input_tokens === "number" ? usage.input_tokens : this.promptTokens;
     this.completionTokens = typeof usage.output_tokens === "number" ? usage.output_tokens : this.completionTokens;
+    this.cachedDetails = cachedDetails(usage);
     const hasTools = array(response.output).some((value) => object(value)?.type === "function_call");
     const incomplete = object(response.incomplete_details);
     this.chunk({}, hasTools ? "tool_calls" : response.status === "incomplete" && incomplete?.reason === "max_output_tokens" ? "length" : "stop");
     if (this.includeUsage) {
-      this.push(`data: ${JSON.stringify({ id: this.id, object: "chat.completion.chunk", created: this.created, model: this.publicModel, choices: [], usage: { prompt_tokens: this.promptTokens, completion_tokens: this.completionTokens, total_tokens: this.promptTokens + this.completionTokens } })}\n\n`);
+      this.push(`data: ${JSON.stringify({ id: this.id, object: "chat.completion.chunk", created: this.created, model: this.publicModel, choices: [], usage: { prompt_tokens: this.promptTokens, completion_tokens: this.completionTokens, total_tokens: this.promptTokens + this.completionTokens, ...this.cachedDetails } })}\n\n`);
     }
   }
 

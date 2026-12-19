@@ -17,9 +17,19 @@ export interface UsageCounts {
   tpd: number;
 }
 
+/** Prompt-cache tokens for the rolling day. */
+export interface CacheCounts {
+  cacheRead: number;
+  cacheWrite: number;
+}
+
 export interface UsageSnapshot {
   providers: Record<string, UsageCounts>;
   models: Record<string, UsageCounts>;
+  cache?: {
+    providers: Record<string, CacheCounts>;
+    models: Record<string, CacheCounts>;
+  };
 }
 
 export interface DisabledKey {
@@ -40,6 +50,8 @@ export interface PublicKeyState {
   limits?: KeyLimits;
   /** Current rolling usage for this key. */
   usage?: UsageCounts;
+  /** Rolling prompt-cache tokens for this key. */
+  cache?: CacheCounts;
 }
 
 export interface ProviderSettings {
@@ -62,6 +74,8 @@ export interface ProviderSettings {
   fixedModel?: string;
   /** Dead keys stay listed here until a manual or successful test re-enables them. */
   disabledKeys?: DisabledKey[];
+  /** Set false to keep auto-mint away from this provider's key pool. Omitted means allowed. */
+  autoMint?: boolean;
   /** Default limits for every key without its own limit. */
   limits?: KeyLimits;
   /** Limits for one saved key, keyed by the key value. */
@@ -179,4 +193,8 @@ export interface ProviderHealth {
   checkedAt?: string;
   message?: string;
   consecutiveErrors?: number;
+  /** Enabled keys that currently have an error streak. */
+  failingKeys?: number;
+  /** Enabled keys in the pool when the health was computed. */
+  poolSize?: number;
 }

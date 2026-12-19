@@ -7,6 +7,7 @@ import {
   POLLINATIONS_STEALTH_PROVIDER
 } from "./constants.js";
 import { REASONING_EFFORTS, type ReasoningEffort } from "./reasoning.js";
+import { validateProxyAddress } from "./providers.js";
 import type {
   HuggingFaceSettings,
   KeyLimits,
@@ -101,7 +102,13 @@ export function parseHuggingFaceConfig(value: unknown, current?: HuggingFaceSett
   const create = input.create === undefined ? current?.create ?? true : boolean(input.create, "huggingFace.create");
   let token = current?.token;
   if (input.token !== undefined) {
-    token = input.token === null || input.token === "" ? undefined : text(input.token, "huggingFace.token", 4000);
+    if (input.token === null || input.token === "") token = undefined;
+    else {
+      token = text(input.token, "huggingFace.token", 4000);
+      if (/[\s\u0000-\u001f\u007f]/.test(token)) {
+        throw new SettingsValidationError("huggingFace.token must not contain spaces, newlines or control characters.");
+      }
+    }
   }
   return { repoId, path, private: isPrivate, create, ...(token ? { token } : {}) };
 }
@@ -206,6 +213,10 @@ export function validateSettings(input: unknown): Settings {
     if (visibility !== undefined && visibility !== "private" && visibility !== "public") {
       throw new SettingsValidationError(`providers.${name}.visibility must be private or public.`);
     }
+    const autoMint = provider.autoMint;
+    if (autoMint !== undefined && typeof autoMint !== "boolean") {
+      throw new SettingsValidationError(`providers.${name}.autoMint must be true or false.`);
+    }
     const upstreamApi = provider.upstreamApi;
     if (upstreamApi !== undefined && upstreamApi !== "chat/completions" && upstreamApi !== "responses" && upstreamApi !== "anthropic") {
       throw new SettingsValidationError(`providers.${name}.upstreamApi must be chat/completions, responses, or anthropic.`);
@@ -231,6 +242,7 @@ export function validateSettings(input: unknown): Settings {
       ...(title === undefined ? {} : { title }),
       ...(description === undefined ? {} : { description }),
       ...(visibility === undefined ? {} : { visibility }),
+      ...(autoMint === undefined ? {} : { autoMint }),
       ...(upstreamApi === undefined ? {} : { upstreamApi }),
       ...(chatViaResponses === undefined ? {} : { chatViaResponses })
     };
@@ -298,10 +310,11 @@ export function validateSettings(input: unknown): Settings {
   const rawProxies = root.proxies === undefined ? [] : root.proxies;
   if (!Array.isArray(rawProxies)) throw new SettingsValidationError("proxies must be an array of proxy addresses.");
   const proxies = rawProxies.map((value, index) => {
-    if (typeof value !== "string" || !value.trim() || value.length > 300 || /\s/.test(value.trim())) {
-      throw new SettingsValidationError(`proxies[${index}] must be a non-empty proxy address (host:port or URL) without spaces.`);
+    try {
+      return validateProxyAddress(value, `proxies[${index}]`);
+    } catch (error) {
+      throw new SettingsValidationError(error instanceof Error ? error.message : `proxies[${index}] is invalid.`);
     }
-    return value.trim();
   });
 
   let huggingFace: HuggingFaceSettings | undefined;
@@ -466,11 +479,16 @@ async function writeSettings(settings: Settings, filePath = settingsPath): Promi
 
 export class SettingsStore {
   private settings: Settings;
-  private revision = 1;
+  private version = 1;
   private saveQueue: Promise<unknown> = Promise.resolve();
 
   constructor(settings: Settings, private readonly filePath = settingsPath) {
     this.settings = validateSettings(settings);
+  }
+
+  /** Bumps on every persisted change; lets callers cache settings-derived values. */
+  get revision(): number {
+    return this.version;
   }
 
   get(): Settings {
@@ -497,7 +515,7 @@ export class SettingsStore {
       })
     );
     return {
-      revision: this.revision,
+      revision: this.version,
       server: { ...server, hasProxyApiKey: Boolean(proxyApiKey) },
       providers,
       models: settings.models,
@@ -516,7 +534,7 @@ export class SettingsStore {
       const validated = validateSettings(next);
       await writeSettings(validated, this.filePath);
       this.settings = validated;
-      this.revision += 1;
+      this.version += 1;
       return publicHuggingFace(this.get().huggingFace) as PublicHuggingFaceSettings;
     });
     this.saveQueue = operation.catch(() => undefined);
@@ -549,7 +567,7 @@ export class SettingsStore {
       const validated = validateSettings(next);
       await writeSettings(validated, this.filePath);
       this.settings = validated;
-      this.revision += 1;
+      this.version += 1;
     });
     this.saveQueue = operation.catch(() => undefined);
     return operation;
@@ -567,7 +585,7 @@ export class SettingsStore {
 
   async update(update: SettingsUpdate): Promise<PublicSettings> {
     const operation = this.saveQueue.then(async () => {
-      if (update.revision !== undefined && update.revision !== this.revision) {
+      if (update.revision !== undefined && update.revision !== this.version) {
         const error = new SettingsValidationError("Settings changed in another tab. Reload before saving.");
         error.statusCode = 409;
         throw error;
@@ -634,7 +652,7 @@ export class SettingsStore {
       const validated = validateSettings(next);
       await writeSettings(validated, this.filePath);
       this.settings = validated;
-      this.revision += 1;
+      this.version += 1;
       return this.getPublic();
     });
     this.saveQueue = operation.catch(() => undefined);

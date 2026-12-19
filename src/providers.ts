@@ -38,6 +38,39 @@ export function routeSupportsEndpoint(settings: Settings, route: RouteSettings, 
   return endpoint === "embeddings" || preference === undefined || preference === endpoint;
 }
 
+const PROXY_PROTOCOLS = new Set(["http:", "https:", "socks4:", "socks4a:", "socks5:", "socks5a:"]);
+
+/** Add a scheme to bare host:port values so URL parsers and agents agree. */
+export function normalizeProxy(value: string): string {
+  const trimmed = value.trim();
+  if (/^socks[45]a?:/i.test(trimmed) && !/^socks[45]a?:\/\//i.test(trimmed)) return trimmed.replace(/^socks/i, "socks").replace(":", "://");
+  return /^[a-z0-9+.-]+:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+}
+
+/** Validate one proxy address (host:port or URL) and return it trimmed. Throws a plain Error. */
+export function validateProxyAddress(value: unknown, label: string): string {
+  if (typeof value !== "string" || !value.trim() || value.length > 300 || /\s/.test(value.trim())) {
+    throw new Error(`${label} must be a proxy address without spaces (host:port or http/https/socks URL).`);
+  }
+  const trimmed = value.trim();
+  let url: URL;
+  try {
+    url = new URL(normalizeProxy(trimmed));
+  } catch {
+    throw new Error(`${label} must be a valid proxy address such as host:port or socks5://host:port.`);
+  }
+  if (!PROXY_PROTOCOLS.has(url.protocol)) {
+    throw new Error(`${label} must use http, https, socks4, socks4a, socks5, or socks5a.`);
+  }
+  // URL drops default ports (https://host:443 → ""), so confirm the written address ends in :port.
+  const writtenPort = /:(\d{1,5})$/.exec(trimmed)?.[1];
+  const port = url.port ? Number(url.port) : writtenPort ? Number(writtenPort) : 0;
+  if (!url.hostname || !(port >= 1 && port <= 65535)) {
+    throw new Error(`${label} must include both a host and a port.`);
+  }
+  return trimmed;
+}
+
 export function maskSecrets(message: string, secrets: string[]): string {
   for (const secret of [...new Set(secrets)].filter(Boolean).sort((a, b) => b.length - a.length)) {
     message = message.split(secret).join("[REDACTED]");

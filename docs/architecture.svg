@@ -1,0 +1,255 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 860" width="1280" height="860" role="img" aria-labelledby="title desc" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif">
+  <title id="title">Relay architecture</title>
+  <desc id="desc">Request flow from OpenAI-compatible clients through Fastify and ProxyService to provider adapters, plus admin routes, storage files, and background jobs.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#8b9196"/>
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#7aa2ff"/>
+    </marker>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#16191b" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="860" fill="#0b0c0d"/>
+  <rect width="1280" height="860" fill="url(#grid)"/>
+
+  <!-- Header -->
+  <text x="48" y="58" fill="#e7e9ea" font-size="26" font-weight="600" letter-spacing="-0.4">Relay architecture</text>
+  <text x="48" y="82" fill="#a3a9ae" font-size="13">One OpenAI-compatible surface in front of many providers. Single Node.js process, Fastify 5, TypeScript.</text>
+  <line x1="48" y1="102" x2="1232" y2="102" stroke="#25282b"/>
+
+  <!-- Legend -->
+  <g transform="translate(930 38)" font-size="11" fill="#8b9196">
+    <rect x="0" y="0" width="12" height="12" rx="2" fill="#111314" stroke="#383d42"/>
+    <text x="18" y="10">route / component</text>
+    <rect x="126" y="0" width="12" height="12" rx="2" fill="#111314" stroke="#7aa2ff" stroke-dasharray="3 2"/>
+    <text x="144" y="10">storage file</text>
+    <line x1="240" y1="6" x2="266" y2="6" stroke="#7aa2ff" marker-end="url(#arrow-accent)"/>
+    <text x="274" y="10">request path</text>
+  </g>
+
+  <!-- Column labels -->
+  <g font-size="10.5" fill="#8b9196" letter-spacing="1.2" font-weight="600">
+    <text x="48" y="132">CLIENTS</text>
+    <text x="268" y="132">EDGE · FASTIFY</text>
+    <text x="556" y="132">PROXY SERVICE</text>
+    <text x="900" y="132">UPSTREAM</text>
+  </g>
+
+  <!-- ============ CLIENTS ============ -->
+  <g>
+    <rect x="48" y="146" width="168" height="128" rx="8" fill="#111314" stroke="#383d42"/>
+    <text x="64" y="174" fill="#e7e9ea" font-size="14" font-weight="600">Clients</text>
+    <g font-size="11.5" fill="#a3a9ae">
+      <text x="64" y="198">OpenAI SDK</text>
+      <text x="64" y="216">curl / scripts</text>
+      <text x="64" y="234">Browser dashboard</text>
+      <text x="64" y="252">/paid/v1 · /open/v1</text>
+    </g>
+    <rect x="48" y="300" width="168" height="76" rx="8" fill="#111314" stroke="#25282b"/>
+    <text x="64" y="326" fill="#e7e9ea" font-size="12.5" font-weight="600">/health</text>
+    <text x="64" y="346" fill="#8b9196" font-size="11">Public totals: providers,</text>
+    <text x="64" y="361" fill="#8b9196" font-size="11">keys, disabled reasons</text>
+  </g>
+
+  <!-- ============ EDGE ============ -->
+  <g>
+    <rect x="268" y="146" width="236" height="128" rx="8" fill="#111314" stroke="#7aa2ff"/>
+    <text x="284" y="172" fill="#e7e9ea" font-size="14" font-weight="600">Fastify app</text>
+    <text x="284" y="190" fill="#8b9196" font-size="11">src/app.ts</text>
+    <g font-size="11.5" fill="#a3a9ae">
+      <text x="284" y="214">onRequest · origin check</text>
+      <text x="284" y="232">authorize · SHA-256 token</text>
+      <text x="284" y="250">CSP · no-store admin</text>
+      <text x="284" y="266">JSON body limit 10 MB</text>
+    </g>
+
+    <rect x="268" y="294" width="236" height="82" rx="8" fill="#111314" stroke="#383d42"/>
+    <text x="284" y="320" fill="#e7e9ea" font-size="12.5" font-weight="600">Admin API · /admin/*</text>
+    <g font-size="11" fill="#8b9196">
+      <text x="284" y="338">settings · status · stats · audit</text>
+      <text x="284" y="354">conversations · errors · proxies</text>
+      <text x="284" y="370">export · restart · provider test</text>
+    </g>
+
+    <rect x="268" y="396" width="236" height="118" rx="8" fill="#111314" stroke="#383d42"/>
+    <text x="284" y="422" fill="#e7e9ea" font-size="12.5" font-weight="600">OpenAI-compatible routes</text>
+    <g font-size="11" fill="#8b9196">
+      <text x="284" y="440">GET  /v1/models</text>
+      <text x="284" y="456">POST /v1/chat/completions</text>
+      <text x="284" y="472">POST /v1/responses</text>
+      <text x="284" y="488">POST /v1/embeddings</text>
+      <text x="284" y="504" fill="#7aa2ff" font-family="ui-monospace, Consolas, monospace" font-size="10.5">/v1 · /paid/v1 · /open/v1</text>
+    </g>
+  </g>
+
+  <!-- ============ PROXY SERVICE ============ -->
+  <g>
+    <rect x="556" y="146" width="312" height="368" rx="10" fill="#111314" stroke="#7aa2ff"/>
+    <text x="574" y="174" fill="#e7e9ea" font-size="15" font-weight="600">ProxyService</text>
+    <text x="574" y="191" fill="#8b9196" font-size="11">src/proxy.ts · forward()</text>
+
+    <!-- step boxes -->
+    <g font-size="11.5">
+      <rect x="574" y="208" width="276" height="40" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="588" y="225" fill="#e7e9ea" font-weight="600">1 · Resolve</text>
+      <text x="588" y="240" fill="#8b9196" font-size="10.5">model → routes · reasoning · secret cache</text>
+
+      <rect x="574" y="256" width="276" height="58" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="588" y="273" fill="#e7e9ea" font-weight="600">2 · Lease key · try route</text>
+      <text x="588" y="288" fill="#8b9196" font-size="10.5">enabled keys → canUse(limits) → acquire()</text>
+      <text x="588" y="303" fill="#8b9196" font-size="10.5">least-busy + rotation · skip hard-cooled · 3 rounds</text>
+
+      <rect x="574" y="322" width="276" height="40" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="588" y="339" fill="#e7e9ea" font-weight="600">3 · Prepare upstream call</text>
+      <text x="588" y="354" fill="#8b9196" font-size="10.5">translate / rewrite · plugin hooks · timeouts</text>
+
+      <rect x="574" y="370" width="276" height="58" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="588" y="387" fill="#e7e9ea" font-weight="600">4 · Hand off the reply</text>
+      <text x="588" y="402" fill="#8b9196" font-size="10.5">JSON · translated SSE · raw SSE + auto-continue</text>
+      <text x="588" y="417" fill="#8b9196" font-size="10.5">idle watchdog · heartbeat · hijack for pass-through</text>
+
+      <rect x="574" y="436" width="276" height="58" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="588" y="453" fill="#e7e9ea" font-weight="600">5 · Settle</text>
+      <text x="588" y="468" fill="#8b9196" font-size="10.5">tokens + cache read/write · audit entry</text>
+      <text x="588" y="483" fill="#8b9196" font-size="10.5">save chat · release lease · disable bad keys</text>
+    </g>
+  </g>
+
+  <!-- ============ UPSTREAM ============ -->
+  <g>
+    <rect x="900" y="146" width="332" height="368" rx="10" fill="#111314" stroke="#383d42"/>
+    <text x="918" y="174" fill="#e7e9ea" font-size="15" font-weight="600">Adapters &amp; providers</text>
+    <text x="918" y="191" fill="#8b9196" font-size="11">format chosen per provider</text>
+
+    <g font-size="11.5">
+      <rect x="918" y="208" width="296" height="62" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="932" y="226" fill="#e7e9ea" font-weight="600">OpenAI-compatible</text>
+      <text x="932" y="242" fill="#8b9196" font-size="10.5">chat · responses · embeddings passed through</text>
+      <text x="932" y="257" fill="#8b9196" font-size="10.5">Unorouter, Pollinations, Cloudflare, custom</text>
+
+      <rect x="918" y="278" width="296" height="62" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="932" y="296" fill="#e7e9ea" font-weight="600">Anthropic Messages</text>
+      <text x="932" y="312" fill="#8b9196" font-size="10.5">chat → /messages · tools · images · thinking</text>
+      <text x="932" y="327" fill="#8b9196" font-size="10.5">cache_read / cache_creation usage → OpenAI shape</text>
+
+      <rect x="918" y="348" width="296" height="62" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="932" y="366" fill="#e7e9ea" font-weight="600">Responses translation</text>
+      <text x="932" y="382" fill="#8b9196" font-size="10.5">chat → /responses when chatViaResponses is on</text>
+      <text x="932" y="397" fill="#8b9196" font-size="10.5">cached_tokens carried through to usage details</text>
+
+      <rect x="918" y="418" width="296" height="76" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="932" y="436" fill="#e7e9ea" font-weight="600">Shared helpers</text>
+      <text x="932" y="452" fill="#8b9196" font-size="10.5">reasoning.ts · reasoning effort + budgets</text>
+      <text x="932" y="467" fill="#8b9196" font-size="10.5">plugins.ts · baseUrl / headers / prepareRequest</text>
+      <text x="932" y="482" fill="#8b9196" font-size="10.5">providers.ts · auth class · retryable · mask</text>
+    </g>
+  </g>
+
+  <!-- ============ STORAGE ============ -->
+  <g>
+    <text x="48" y="566" fill="#8b9196" font-size="10.5" letter-spacing="1.2" font-weight="600">PERSISTENT STATE (disk)</text>
+    <g font-size="11.5">
+      <rect x="48" y="580" width="196" height="76" rx="6" fill="#111314" stroke="#7aa2ff" stroke-dasharray="4 3"/>
+      <text x="64" y="602" fill="#e7e9ea" font-weight="600">settings.json</text>
+      <text x="64" y="619" fill="#8b9196" font-size="10.5">atomic write · revision</text>
+      <text x="64" y="634" fill="#8b9196" font-size="10.5">keys masked in public view</text>
+      <text x="64" y="648" fill="#8b9196" font-size="10.5">disabledKeys reasons</text>
+
+      <rect x="260" y="580" width="196" height="76" rx="6" fill="#111314" stroke="#7aa2ff" stroke-dasharray="4 3"/>
+      <text x="276" y="602" fill="#e7e9ea" font-weight="600">key-usage.json</text>
+      <text x="276" y="619" fill="#8b9196" font-size="10.5">rolling rpm / rpd / tpd</text>
+      <text x="276" y="634" fill="#8b9196" font-size="10.5">cache read / write totals</text>
+      <text x="276" y="648" fill="#8b9196" font-size="10.5">idle keys pruned</text>
+
+      <rect x="472" y="580" width="220" height="76" rx="6" fill="#111314" stroke="#7aa2ff" stroke-dasharray="4 3"/>
+      <text x="488" y="602" fill="#e7e9ea" font-weight="600">conversations.jsonl</text>
+      <text x="488" y="619" fill="#8b9196" font-size="10.5">byte-range index cache</text>
+      <text x="488" y="634" fill="#8b9196" font-size="10.5">tail re-index · rotate .1</text>
+      <text x="488" y="648" fill="#8b9196" font-size="10.5">take / restore for archive</text>
+
+      <rect x="708" y="580" width="180" height="76" rx="6" fill="#111314" stroke="#7aa2ff" stroke-dasharray="4 3"/>
+      <text x="724" y="602" fill="#e7e9ea" font-weight="600">errors.log</text>
+      <text x="724" y="619" fill="#8b9196" font-size="10.5">rotate .1 at cap</text>
+      <text x="724" y="634" fill="#8b9196" font-size="10.5">backward tail read</text>
+      <text x="724" y="648" fill="#8b9196" font-size="10.5">secrets masked</text>
+
+      <rect x="904" y="580" width="160" height="76" rx="6" fill="#111314" stroke="#7aa2ff" stroke-dasharray="4 3"/>
+      <text x="920" y="602" fill="#e7e9ea" font-weight="600">proxies-state</text>
+      <text x="920" y="619" fill="#8b9196" font-size="10.5">liveness · cap timer</text>
+      <text x="920" y="634" fill="#8b9196" font-size="10.5">minted today</text>
+      <text x="920" y="648" fill="#8b9196" font-size="10.5">key allowance</text>
+
+      <rect x="1080" y="580" width="152" height="76" rx="6" fill="#111314" stroke="#7aa2ff" stroke-dasharray="4 3"/>
+      <text x="1096" y="602" fill="#e7e9ea" font-weight="600">tmp/hf-roll/</text>
+      <text x="1096" y="619" fill="#8b9196" font-size="10.5">00001.jsonl</text>
+      <text x="1096" y="634" fill="#8b9196" font-size="10.5">00002.jsonl …</text>
+      <text x="1096" y="648" fill="#8b9196" font-size="10.5">uploaded in order</text>
+    </g>
+  </g>
+
+  <!-- ============ BACKGROUND JOBS + MEMORY ============ -->
+  <g>
+    <text x="48" y="698" fill="#8b9196" font-size="10.5" letter-spacing="1.2" font-weight="600">BACKGROUND &amp; PERIODIC</text>
+    <rect x="48" y="712" width="420" height="112" rx="8" fill="#111314" stroke="#383d42"/>
+    <g font-size="11.5">
+      <rect x="64" y="718" width="400" height="48" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="78" y="739" fill="#e7e9ea" font-weight="600">Hugging Face batch roll-up</text>
+      <text x="78" y="755" fill="#8b9196" font-size="10.5">every 1000 chats → 00001.jsonl, 00002.jsonl, … (restore on failure)</text>
+
+      <rect x="64" y="770" width="400" height="46" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="78" y="790" fill="#e7e9ea" font-weight="600">BackgroundJob · GET /admin/proxies/jobs</text>
+      <text x="78" y="806" fill="#8b9196" font-size="10.5">proxy check · import · manual mint (202, one at a time)</text>
+    </g>
+
+    <g font-size="11.5">
+      <rect x="504" y="718" width="348" height="48" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="518" y="739" fill="#e7e9ea" font-weight="600">Auto-mint · every 60 s</text>
+      <text x="518" y="755" fill="#8b9196" font-size="10.5">Hanzo pool below target → mint; per-provider autoMint switch</text>
+
+      <rect x="504" y="770" width="348" height="46" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="518" y="790" fill="#e7e9ea" font-weight="600">Manual HF upload</text>
+      <text x="518" y="806" fill="#8b9196" font-size="10.5">snapshot of active conversations.jsonl → configured repo path</text>
+    </g>
+
+    <g font-size="11.5">
+      <rect x="904" y="718" width="308" height="98" rx="5" fill="#17191b" stroke="#25282b"/>
+      <text x="918" y="740" fill="#e7e9ea" font-weight="600">In-process memory (lost on restart)</text>
+      <text x="918" y="761" fill="#8b9196" font-size="10.5">health: per-key failure streak + state</text>
+      <text x="918" y="778" fill="#8b9196" font-size="10.5">leases: in-use counts + cooldowns</text>
+      <text x="918" y="795" fill="#8b9196" font-size="10.5">stats: totals, streams, cache tokens</text>
+      <text x="918" y="811" fill="#8b9196" font-size="10.5">audit: newest 500 requests</text>
+    </g>
+  </g>
+
+  <!-- ============ ARROWS ============ -->
+  <g fill="none" stroke="#7aa2ff" stroke-width="1.6" marker-end="url(#arrow-accent)">
+    <path d="M216 206 H262"/>
+    <path d="M504 230 H550"/>
+    <path d="M868 300 H894"/>
+    <path d="M712 514 V564"/>
+    <path d="M386 514 V564"/>
+    <path d="M528 692 V660"/>
+  </g>
+  <g fill="none" stroke="#383d42" stroke-width="1.3" stroke-dasharray="3 4">
+    <path d="M216 338 H262"/>
+    <path d="M504 336 H600 V410 H558"/>
+    <path d="M240 712 V660"/>
+    <path d="M1040 712 V660"/>
+  </g>
+
+  <!-- flow captions -->
+  <g font-size="10.5" fill="#8b9196">
+    <text x="222" y="198">POST</text>
+    <text x="510" y="222">forward()</text>
+    <text x="876" y="290">fetch</text>
+    <text x="720" y="542">write</text>
+    <text x="394" y="546">read / write</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="48" y="846" fill="#8b9196" font-size="10.5">Health, leases, stats, and audit live in process memory. Everything else is on disk. One process per settings file.</text>
+</svg>

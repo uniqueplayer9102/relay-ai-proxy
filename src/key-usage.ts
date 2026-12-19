@@ -1,12 +1,16 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import type { KeyLimits, UsageCounts } from "./types.js";
+import type { CacheCounts, KeyLimits, UsageCounts } from "./types.js";
 
 interface Bucket {
   at: number;
   requests: number;
   tokens: number;
+  /** Prompt tokens served from the provider's prompt cache. */
+  cacheRead?: number;
+  /** Prompt tokens written into the provider's prompt cache. */
+  cacheWrite?: number;
 }
 
 interface UsageRecord {
@@ -22,6 +26,7 @@ interface UsageFile {
 
 const MINUTE_BUCKET_MS = 10_000;
 const DAY_BUCKET_MS = 3_600_000;
+const IDLE_KEY_MS = 24 * 3_600_000;
 
 export function keyUsageFilePath(): string {
   return process.env.AI_PROXY_KEY_USAGE || resolve(process.cwd(), "key-usage.json");
@@ -51,7 +56,7 @@ function prune(record: UsageRecord, now: number): void {
   record.day = record.day.filter((bucket) => bucket.at > dayFloor);
 }
 
-function add(record: UsageRecord, now: number, requests: number, tokens: number): void {
+function add(record: UsageRecord, now: number, requests: number, tokens: number, cacheRead = 0, cacheWrite = 0): void {
   prune(record, now);
   if (requests) {
     const at = Math.floor(now / MINUTE_BUCKET_MS) * MINUTE_BUCKET_MS;
@@ -59,14 +64,20 @@ function add(record: UsageRecord, now: number, requests: number, tokens: number)
     if (bucket) bucket.requests += requests;
     else record.minute.push({ at, requests, tokens: 0 });
   }
-  if (requests || tokens) {
+  if (requests || tokens || cacheRead || cacheWrite) {
     const at = Math.floor(now / DAY_BUCKET_MS) * DAY_BUCKET_MS;
     const bucket = record.day.find((entry) => entry.at === at);
     if (bucket) {
       bucket.requests += requests;
       bucket.tokens += tokens;
+      if (cacheRead) bucket.cacheRead = (bucket.cacheRead ?? 0) + cacheRead;
+      if (cacheWrite) bucket.cacheWrite = (bucket.cacheWrite ?? 0) + cacheWrite;
     } else {
-      record.day.push({ at, requests, tokens });
+      record.day.push({
+        at, requests, tokens,
+        ...(cacheRead ? { cacheRead } : {}),
+        ...(cacheWrite ? { cacheWrite } : {})
+      });
     }
   }
 }
@@ -80,10 +91,24 @@ function counts(record: UsageRecord, now: number): UsageCounts {
   };
 }
 
-/** Counts requests and tokens per key and per public model, in rolling windows. */
+function cacheCounts(record: UsageRecord, now: number): CacheCounts {
+  prune(record, now);
+  return {
+    cacheRead: record.day.reduce((total, bucket) => total + (bucket.cacheRead ?? 0), 0),
+    cacheWrite: record.day.reduce((total, bucket) => total + (bucket.cacheWrite ?? 0), 0)
+  };
+}
+
+/** Newest day bucket timestamp, used to decide whether a record is idle. */
+function lastActivity(record: UsageRecord): number {
+  return Math.max(0, ...record.day.map((bucket) => bucket.at), ...record.minute.map((bucket) => bucket.at));
+}
+
+/** Counts requests, tokens and prompt-cache tokens per key and per public model, in rolling windows. */
 export class KeyUsageTracker {
   private data: UsageFile = { version: 1, keys: {}, models: {} };
   private loaded = false;
+  private dirty = false;
   private saveChain: Promise<void> = Promise.resolve();
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -100,10 +125,30 @@ export class KeyUsageTracker {
           keys: parsed.keys,
           models: parsed.models && typeof parsed.models === "object" ? parsed.models : {}
         };
+        this.pruneIdle(Date.now());
       }
     } catch {
       // No usage file yet, or it is unreadable: start empty.
     }
+  }
+
+  /** Drop key buckets that have had no activity for more than a day. */
+  private pruneIdle(now: number): boolean {
+    let changed = false;
+    for (const [provider, records] of Object.entries(this.data.keys)) {
+      for (const [id, record] of Object.entries(records)) {
+        prune(record, now);
+        if (lastActivity(record) <= now - IDLE_KEY_MS) {
+          delete records[id];
+          changed = true;
+        }
+      }
+      if (!Object.keys(records).length) {
+        delete this.data.keys[provider];
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   private keyRecord(provider: string, key: string): UsageRecord {
@@ -120,9 +165,19 @@ export class KeyUsageTracker {
     return record ? counts(record, Date.now()) : { rpm: 0, rpd: 0, tpd: 0 };
   }
 
+  keyCacheUsage(provider: string, key: string): CacheCounts {
+    const record = this.data.keys[provider]?.[keyId(provider, key)];
+    return record ? cacheCounts(record, Date.now()) : { cacheRead: 0, cacheWrite: 0 };
+  }
+
   modelUsage(model: string): UsageCounts {
     const record = this.data.models[model];
     return record ? counts(record, Date.now()) : { rpm: 0, rpd: 0, tpd: 0 };
+  }
+
+  modelCacheUsage(model: string): CacheCounts {
+    const record = this.data.models[model];
+    return record ? cacheCounts(record, Date.now()) : { cacheRead: 0, cacheWrite: 0 };
   }
 
   canUse(provider: string, key: string, limits: KeyLimits): boolean {
@@ -137,14 +192,21 @@ export class KeyUsageTracker {
     const now = Date.now();
     add(this.keyRecord(provider, key), now, 1, 0);
     add(this.modelRecord(model), now, 1, 0);
-    this.scheduleSave();
+    this.markDirty();
   }
 
-  recordTokens(provider: string, key: string, model: string, tokens: number): void {
-    if (!(tokens > 0)) return;
+  recordTokens(provider: string, key: string, model: string, tokens: number, cache?: Partial<CacheCounts>): void {
+    const cacheRead = cache?.cacheRead ?? 0;
+    const cacheWrite = cache?.cacheWrite ?? 0;
+    if (!(tokens > 0) && !(cacheRead > 0) && !(cacheWrite > 0)) return;
     const now = Date.now();
-    add(this.keyRecord(provider, key), now, 0, tokens);
-    add(this.modelRecord(model), now, 0, tokens);
+    add(this.keyRecord(provider, key), now, 0, tokens, cacheRead, cacheWrite);
+    add(this.modelRecord(model), now, 0, tokens, cacheRead, cacheWrite);
+    this.markDirty();
+  }
+
+  private markDirty(): void {
+    this.dirty = true;
     this.scheduleSave();
   }
 
@@ -158,6 +220,9 @@ export class KeyUsageTracker {
   }
 
   private persist(): Promise<void> {
+    if (!this.dirty) return this.saveChain;
+    this.dirty = false;
+    this.pruneIdle(Date.now());
     const payload = JSON.stringify(this.data);
     this.saveChain = this.saveChain
       .then(async () => {
