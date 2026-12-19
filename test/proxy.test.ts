@@ -1351,6 +1351,90 @@ test("Hugging Face export needs a token and an empty log is reported", async () 
   await app.close();
 });
 
+test("admin writes reject requests from another origin", async () => {
+  const store = storeFor();
+  const app = await buildApp(store, { logger: false });
+  const blocked = await app.inject({
+    method: "PUT",
+    url: "/admin/settings",
+    headers: { ...authorization, host: "127.0.0.1:8788", origin: "https://evil.example" },
+    payload: { revision: 1 }
+  });
+  assert.equal(blocked.statusCode, 403);
+  assert.equal(store.getPublic().revision, 1);
+  const opaque = await app.inject({
+    method: "DELETE",
+    url: "/admin/conversations",
+    headers: { ...authorization, host: "127.0.0.1:8788", origin: "null" }
+  });
+  assert.equal(opaque.statusCode, 403);
+  const crossSite = await app.inject({
+    method: "POST",
+    url: "/admin/restart",
+    headers: { ...authorization, host: "127.0.0.1:8788", "sec-fetch-site": "cross-site" }
+  });
+  assert.equal(crossSite.statusCode, 403);
+  const sameOrigin = await app.inject({
+    method: "PUT",
+    url: "/admin/settings",
+    headers: { ...authorization, host: "127.0.0.1:8788", origin: "http://127.0.0.1:8788" },
+    payload: { revision: 1 }
+  });
+  assert.equal(sameOrigin.statusCode, 200);
+  const readOnly = await app.inject({
+    method: "GET",
+    url: "/admin/settings",
+    headers: { ...authorization, host: "127.0.0.1:8788", origin: "https://evil.example" }
+  });
+  assert.equal(readOnly.statusCode, 200);
+  await app.close();
+});
+
+test("health reports provider, key and request totals without secrets", async () => {
+  const store = storeFor();
+  const app = await buildApp(store, { logger: false });
+  const response = await app.inject({ method: "GET", url: "/health" });
+  assert.equal(response.statusCode, 200);
+  const body = response.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.configuredModels, Object.keys(store.get().models).length);
+  const providers = store.get().providers;
+  assert.deepEqual(body.providers, {
+    total: Object.keys(providers).length,
+    enabled: Object.values(providers).filter((provider) => provider.enabled).length,
+    online: 0,
+    warning: 0,
+    offline: 0,
+    unknown: Object.keys(providers).length
+  });
+  assert.deepEqual(body.keys, { saved: 2, disabled: 0 });
+  assert.equal(typeof body.requests.total, "number");
+  assert.ok(body.requests.total >= 0);
+  assert.equal(response.body.includes("unorouter-secret"), false);
+  assert.equal(response.body.includes("pollinations-secret"), false);
+  await app.close();
+});
+
+test("settings export leaves out keys, tokens and the proxy key", async () => {
+  const settings = configuration();
+  settings.huggingFace = { repoId: "user/chats", path: "conversations.jsonl", private: true, create: true, token: "hf-export-secret" };
+  const app = await buildApp(storeFor(settings), { logger: false });
+  assert.equal((await app.inject({ method: "GET", url: "/admin/settings/export" })).statusCode, 401);
+  const response = await app.inject({ method: "GET", url: "/admin/settings/export", headers: authorization });
+  assert.equal(response.statusCode, 200);
+  assert.match(response.headers["content-disposition"] || "", /relay-settings-\d{4}-\d{2}-\d{2}\.json/);
+  const body = response.json();
+  assert.equal(body.format, "relay-settings");
+  assert.equal(body.settings.server.hasProxyApiKey, true);
+  assert.equal(body.settings.huggingFace.hasToken, true);
+  assert.equal(typeof body.settings.huggingFace.token, "undefined");
+  for (const secret of ["test-proxy-key", "unorouter-secret", "pollinations-secret", "hf-export-secret"]) {
+    assert.equal(response.body.includes(secret), false, secret);
+  }
+  assert.equal(response.body.includes("apiKeys"), false);
+  await app.close();
+});
+
 test("the dashboard and its static assets are available", async () => {
   const app = await buildApp(storeFor(), { logger: false });
   const dashboard = await app.inject({ method: "GET", url: "/admin" });
@@ -1370,6 +1454,7 @@ test("the dashboard and its static assets are available", async () => {
   assert.match(dashboard.body, /id="hf-export-panel"/);
   assert.match(dashboard.body, /id="hf-upload"/);
   assert.match(dashboard.body, /id="hf-token"/);
+  assert.match(dashboard.body, /id="export-settings"/);
   assert.equal(/quick start/i.test(dashboard.body), false);
   assert.equal(/gateway overview/i.test(dashboard.body), false);
   assert.match(dashboard.headers["content-security-policy"] || "", /default-src 'self'/);
@@ -1380,6 +1465,7 @@ test("the dashboard and its static assets are available", async () => {
   assert.match(script.body, /relay_theme/);
   assert.match(script.body, /\/admin\/restart/);
   assert.match(script.body, /\/admin\/export\/huggingface/);
+  assert.match(script.body, /\/admin\/settings\/export/);
   const styles = await app.inject({ method: "GET", url: "/admin/admin.css" });
   assert.equal(styles.statusCode, 200);
   assert.match(styles.body, /html\[data-theme="light"\]/);

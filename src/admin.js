@@ -888,6 +888,25 @@ $("#add-provider-form").addEventListener("submit", event => {
   toast("Provider added. Add its keys and save before testing the connection.");
 });
 
+$("#export-settings").addEventListener("click", async () => {
+  const button = $("#export-settings");
+  button.disabled = true;
+  try {
+    const data = await api("/admin/settings/export");
+    const blob = new Blob([JSON.stringify(data, null, 2) + "\n"], { type: "application/json" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = `relay-settings-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    toast("Settings downloaded. The file has no keys or tokens.");
+  } catch (error) {
+    toast(`Could not export settings: ${error.message}`, "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+
 $("#generate-proxy-key").addEventListener("click", () => {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   const key = "sk-" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");

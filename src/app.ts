@@ -131,6 +131,28 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     reply.header("referrer-policy", "no-referrer");
   });
 
+  // Admin writes must come from the dashboard origin. Requests without browser
+  // headers (curl, scripts) still need the bearer key, so they are not blocked.
+  app.addHook("onRequest", async (request, reply) => {
+    const path = request.raw.url?.split("?")[0] || "";
+    if (!(path === "/admin" || path.startsWith("/admin/"))) return;
+    if (["GET", "HEAD", "OPTIONS"].includes(request.method)) return;
+    if (request.headers["sec-fetch-site"] === "cross-site") {
+      return reply.code(403).send({ error: { message: "Cross-site admin request blocked.", type: "invalid_request_error" } });
+    }
+    const origin = request.headers.origin;
+    if (!origin) return;
+    let originHost = "";
+    try {
+      originHost = new URL(origin).host;
+    } catch {
+      // Opaque origins such as "null" cannot be trusted for a state change.
+    }
+    if (!originHost || originHost !== request.headers.host) {
+      return reply.code(403).send({ error: { message: "Cross-site admin request blocked.", type: "invalid_request_error" } });
+    }
+  });
+
   function authorize(request: FastifyRequest, reply: FastifyReply): boolean {
     if (tokenMatches(request.headers.authorization, store.get().server.proxyApiKey)) return true;
     void reply.code(401).send(openAiError("Invalid or missing proxy API key.", "authentication_error", "invalid_api_key"));
@@ -155,11 +177,36 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
   app.get("/favicon.ico", async (_request, reply) => reply.code(204).send());
   for (const path of Object.keys(adminAssets)) app.get(path, serveAdminAsset);
 
-  app.get("/health", async () => ({
-    ok: true,
-    uptimeSeconds: Math.floor(process.uptime()),
-    configuredModels: Object.keys(store.get().models).length
-  }));
+  app.get("/health", async () => {
+    const settings = store.get();
+    const publicSettings = store.getPublic();
+    const names = Object.keys(settings.providers);
+    const states = names.map((name) => health.get(name)?.state ?? "unknown");
+    const keyStates = Object.values(publicSettings.providers).flatMap((provider) => provider.keyStates);
+    const stats = getStats();
+    return {
+      ok: true,
+      uptimeSeconds: Math.floor(process.uptime()),
+      configuredModels: Object.keys(settings.models).length,
+      providers: {
+        total: names.length,
+        enabled: Object.values(settings.providers).filter((provider) => provider.enabled).length,
+        online: states.filter((state) => state === "online").length,
+        warning: states.filter((state) => state === "warning").length,
+        offline: states.filter((state) => state === "offline").length,
+        unknown: states.filter((state) => state === "unknown").length
+      },
+      keys: {
+        saved: keyStates.length,
+        disabled: keyStates.filter((state) => state.disabled).length
+      },
+      requests: {
+        total: stats.requests,
+        upstreamAttempts: stats.upstreamAttempts,
+        streams: stats.streams
+      }
+    };
+  });
 
   const forward = (endpoint: ProxyEndpoint) => async (request: FastifyRequest, reply: FastifyReply) => {
     if (!authorize(request, reply)) return reply;
@@ -209,6 +256,15 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
   app.get("/admin/settings", async (request, reply): Promise<PublicSettings | FastifyReply> => {
     if (!authorize(request, reply)) return reply;
     return publicWithUsage(store.getPublic());
+  });
+
+  // A portable copy of the configuration with every key and token removed.
+  app.get("/admin/settings/export", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    const exportedAt = new Date().toISOString();
+    reply.header("cache-control", "no-store");
+    reply.header("content-disposition", `attachment; filename="relay-settings-${exportedAt.slice(0, 10)}.json"`);
+    return { format: "relay-settings", version: 1, exportedAt, settings: store.getPublic() };
   });
 
   app.put("/admin/settings", async (request, reply) => {
