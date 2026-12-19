@@ -112,6 +112,10 @@ Most edits made through the dashboard apply immediately. **Host and port changes
 | `AI_PROXY_MAX_KEYS` | API-key pool ceiling per provider (default 1000) |
 | `AI_PROXY_TLS_CERT` | HTTPS certificate chain path |
 | `AI_PROXY_TLS_KEY` | HTTPS private-key path |
+| `HF_TOKEN` | Hugging Face token for chat-log export (overrides a token saved by hfnode) |
+| `HF_ENDPOINT` | Hugging Face Hub base URL (default `https://huggingface.co`) |
+| `HF_HOME` | Hugging Face cache directory; hfnode stores its token under it |
+| `HF_TOKEN_PATH` | Override the hfnode token file location |
 
 ## Dashboard
 
@@ -138,6 +142,26 @@ A key that reaches its request or token limit is skipped before the upstream cal
 ### Errors
 
 The **Errors** page reads the newest entries from `errors.log`, a JSON-lines file written with restricted permissions. Provider failures are recorded with status, provider, upstream model, request path, request ID, and a masked message. API keys are never written to it. The page supports manual refresh and clearing the log.
+
+### Hugging Face export
+
+On the **Chats** page, the **Hugging Face export** card uploads `conversations.jsonl` to a dataset repo:
+
+- Set the dataset repo (for example `username/relay-chats`) and an optional path in the repo (default `conversations.jsonl`).
+- **Create the repo if it is missing** is on by default, and the new repo is **private** by default. Both can be changed.
+- The token comes from the saved token field, then `HF_TOKEN`, then the token stored by [hfnode](https://github.com/uniqueplayer9102/hfnode) or `huggingface_hub` (`~/.cache/huggingface/stored_tokens` or `token`). The token is never returned to the browser or printed in logs.
+- Click **Upload conversations**. The proxy answers at once and uploads in the background through the vendored hfnode Hub protocol (preupload, LFS when the Hub asks for it, then one commit). Proxy traffic keeps flowing.
+- The card shows status, size, commit, and a link to the repo or commit.
+
+The upload reads a temporary snapshot of the log, so new chats can keep appending during the upload. The upload code is vendored from [hfnode](https://github.com/uniqueplayer9102/hfnode) (MIT), so no Python or extra runtime is needed.
+
+Admin API:
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/admin/export/huggingface` | Safe config (no token), token source, and upload status |
+| `PUT` | `/admin/export/huggingface` | Save repo, path, privacy, create flag, and an optional token |
+| `POST` | `/admin/export/huggingface` | Start a background upload (HTTP 202) |
 
 ### Models
 

@@ -23,6 +23,11 @@ before(async () => {
   process.env.AI_PROXY_ERROR_LOG = join(temporaryDirectory, "errors.log");
   process.env.AI_PROXY_CONVERSATIONS_FILE = join(temporaryDirectory, "conversations.jsonl");
   process.env.AI_PROXY_KEY_USAGE = join(temporaryDirectory, "key-usage.json");
+  // Keep Hugging Face token discovery away from the developer's real token files.
+  delete process.env.HF_TOKEN;
+  delete process.env.HF_TOKEN_PATH;
+  delete process.env.HF_ENDPOINT;
+  process.env.HF_HOME = join(temporaryDirectory, "hf-home");
 });
 after(async () => {
   await flushConversationWrites();
@@ -48,6 +53,15 @@ function storeFor(settings = configuration()): SettingsStore {
 }
 
 const authorization = { authorization: "Bearer test-proxy-key" };
+
+async function waitFor(check: () => Promise<boolean>, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error("condition was not met in time");
+}
 
 function chatBody(stream = false) {
   return {
@@ -1220,13 +1234,144 @@ test("conversation list is paged, leaves out bodies, and detail loads the full c
   await app.close();
 });
 
+test("Hugging Face export settings are saved without exposing the token", async () => {
+  const app = await buildApp(storeFor(), { logger: false });
+  const rejected = await app.inject({ method: "GET", url: "/admin/export/huggingface" });
+  assert.equal(rejected.statusCode, 401);
+  const empty = await app.inject({ method: "GET", url: "/admin/export/huggingface", headers: authorization });
+  assert.equal(empty.statusCode, 200);
+  assert.equal(empty.json().repoId, "");
+  assert.equal(empty.json().hasToken, false);
+  assert.equal(empty.json().tokenSource, "none");
+  const saved = await app.inject({
+    method: "PUT", url: "/admin/export/huggingface", headers: authorization,
+    payload: { repoId: "alice/relay-chats", path: "logs/chats.jsonl", private: true, create: false, token: "hf_saved_secret" }
+  });
+  assert.equal(saved.statusCode, 200);
+  assert.equal(saved.json().repoId, "alice/relay-chats");
+  assert.equal(saved.json().path, "logs/chats.jsonl");
+  assert.equal(saved.json().hasToken, true);
+  assert.equal(saved.json().tokenSource, "settings");
+  assert.equal(saved.body.includes("hf_saved_secret"), false);
+  const settingsResponse = await app.inject({ method: "GET", url: "/admin/settings", headers: authorization });
+  assert.equal(settingsResponse.body.includes("hf_saved_secret"), false);
+  const invalidRepo = await app.inject({ method: "PUT", url: "/admin/export/huggingface", headers: authorization, payload: { repoId: "not-a-repo" } });
+  assert.equal(invalidRepo.statusCode, 400);
+  const invalidPath = await app.inject({ method: "PUT", url: "/admin/export/huggingface", headers: authorization, payload: { repoId: "alice/relay-chats", path: "../secret" } });
+  assert.equal(invalidPath.statusCode, 400);
+  await app.close();
+});
+
+test("Hugging Face export uploads the chat log in the background", async () => {
+  await clearConversations();
+  await recordConversation({
+    id: "hf-export-1", at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+    upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
+    messages: [{ role: "user", content: "export me" }], response: { content: "exported reply" }
+  });
+  const calls: Array<{ url: string; init: any }> = [];
+  const fetchImpl = async (input: any, init?: any) => {
+    const url = String(input);
+    calls.push({ url, init });
+    if (url.endsWith("/api/repos/create")) {
+      return new Response(JSON.stringify({ url: "https://huggingface.co/datasets/alice/relay-chats" }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.includes("/preupload/")) {
+      return new Response(JSON.stringify({ files: [{ path: "logs/chats.jsonl", uploadMode: "regular" }] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.includes("/commit/")) {
+      return new Response(JSON.stringify({ commitOid: "c0ffee", commitUrl: "https://huggingface.co/datasets/alice/relay-chats/commit/c0ffee" }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    throw new Error(`unexpected Hugging Face request: ${url}`);
+  };
+  const app = await buildApp(storeFor(), { logger: false, fetchImpl });
+  const saved = await app.inject({
+    method: "PUT", url: "/admin/export/huggingface", headers: authorization,
+    payload: { repoId: "alice/relay-chats", path: "logs/chats.jsonl", private: true, create: true, token: "hf_upload_secret" }
+  });
+  assert.equal(saved.statusCode, 200);
+  const started = await app.inject({ method: "POST", url: "/admin/export/huggingface", headers: authorization });
+  assert.equal(started.statusCode, 202);
+  assert.equal(started.json().ok, true);
+  let config: any = null;
+  await waitFor(async () => {
+    const status = await app.inject({ method: "GET", url: "/admin/export/huggingface", headers: authorization });
+    config = status.json();
+    return config.status.state === "success" || config.status.state === "error";
+  });
+  assert.equal(config.status.state, "success");
+  assert.equal(config.status.result.repoId, "alice/relay-chats");
+  assert.equal(config.status.result.path, "logs/chats.jsonl");
+  assert.equal(config.status.result.commit, "c0ffee");
+  assert.equal(config.status.result.created, true);
+  assert.equal(JSON.stringify(config).includes("hf_upload_secret"), false);
+  const create = calls.find((call) => call.url.endsWith("/api/repos/create"));
+  assert.ok(create);
+  assert.equal(create!.init.headers.Authorization, "Bearer hf_upload_secret");
+  assert.deepEqual(JSON.parse(create!.init.body), { name: "relay-chats", type: "dataset", organization: "alice", private: true });
+  const preupload = calls.find((call) => call.url.includes("/preupload/"));
+  assert.ok(preupload);
+  assert.equal(preupload!.init.headers.Authorization, "Bearer hf_upload_secret");
+  assert.equal(JSON.parse(preupload!.init.body).files[0].path, "logs/chats.jsonl");
+  const commit = calls.find((call) => call.url.includes("/commit/"));
+  assert.ok(commit);
+  assert.ok(commit!.url.includes("/api/datasets/alice/relay-chats/commit/main"));
+  const contents = await readFile(process.env.AI_PROXY_CONVERSATIONS_FILE as string, "utf8");
+  assert.ok(commit!.init.body.includes(Buffer.from(contents).toString("base64")));
+  await app.close();
+});
+
+test("Hugging Face export needs a token and an empty log is reported", async () => {
+  const app = await buildApp(storeFor(), { logger: false });
+  const saved = await app.inject({
+    method: "PUT", url: "/admin/export/huggingface", headers: authorization,
+    payload: { repoId: "alice/relay-chats" }
+  });
+  assert.equal(saved.statusCode, 200);
+  const noToken = await app.inject({ method: "POST", url: "/admin/export/huggingface", headers: authorization });
+  assert.equal(noToken.statusCode, 400);
+  assert.match(noToken.json().error.message, /token/i);
+  const withToken = await app.inject({
+    method: "PUT", url: "/admin/export/huggingface", headers: authorization,
+    payload: { repoId: "alice/relay-chats", token: "hf_second_secret" }
+  });
+  assert.equal(withToken.statusCode, 200);
+  await clearConversations();
+  const started = await app.inject({ method: "POST", url: "/admin/export/huggingface", headers: authorization });
+  assert.equal(started.statusCode, 202);
+  let config: any = null;
+  await waitFor(async () => {
+    const status = await app.inject({ method: "GET", url: "/admin/export/huggingface", headers: authorization });
+    config = status.json();
+    return config.status.state !== "running";
+  });
+  assert.equal(config.status.state, "error");
+  assert.match(config.status.message, /empty/i);
+  assert.equal(JSON.stringify(config).includes("hf_second_secret"), false);
+  await app.close();
+});
+
 test("the dashboard and its static assets are available", async () => {
   const app = await buildApp(storeFor(), { logger: false });
   const dashboard = await app.inject({ method: "GET", url: "/admin" });
   assert.equal(dashboard.statusCode, 200);
-  assert.match(dashboard.body, /Gateway overview/);
-  assert.match(dashboard.body, /id="theme-toggle"/);
+  assert.match(dashboard.body, /<h1 id="page-title">Overview<\/h1>/);
+  assert.match(dashboard.body, /data-theme="dark"/);
+  assert.match(dashboard.body, /data-theme-toggle/);
   assert.match(dashboard.body, /id="restart-server"/);
+  assert.match(dashboard.body, /data-view-target="providers"/);
+  assert.match(dashboard.body, /data-view-target="errors"/);
+  assert.match(dashboard.body, /<span>Logs<\/span>/);
+  assert.match(dashboard.body, /id="view-chats"/);
+  assert.match(dashboard.body, /id="stat-keys"/);
+  assert.match(dashboard.body, /id="overview-activity"/);
+  assert.match(dashboard.body, /id="overview-top-models"/);
+  assert.match(dashboard.body, /id="overview-errors"/);
+  assert.match(dashboard.body, /id="hf-export-panel"/);
+  assert.match(dashboard.body, /id="hf-upload"/);
+  assert.match(dashboard.body, /id="hf-token"/);
+  assert.equal(/quick start/i.test(dashboard.body), false);
+  assert.equal(/gateway overview/i.test(dashboard.body), false);
   assert.match(dashboard.headers["content-security-policy"] || "", /default-src 'self'/);
   const script = await app.inject({ method: "GET", url: "/admin/admin.js" });
   assert.equal(script.statusCode, 200);
@@ -1234,6 +1379,11 @@ test("the dashboard and its static assets are available", async () => {
   assert.match(script.body, /key-pool-summary/);
   assert.match(script.body, /relay_theme/);
   assert.match(script.body, /\/admin\/restart/);
+  assert.match(script.body, /\/admin\/export\/huggingface/);
+  const styles = await app.inject({ method: "GET", url: "/admin/admin.css" });
+  assert.equal(styles.statusCode, 200);
+  assert.match(styles.body, /html\[data-theme="light"\]/);
+  assert.match(styles.body, /--mono/);
   await app.close();
 });
 

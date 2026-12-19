@@ -12,6 +12,7 @@ import { KeyLeaseManager } from "./key-pool.js";
 import { KeyUsageTracker } from "./key-usage.js";
 import { getStats, resetStats } from "./stats.js";
 import { clearConversations, conversationsFilePath, getConversation, listConversations } from "./conversations.js";
+import { ExportConfigurationError, HuggingFaceExporter } from "./hf-export.js";
 import { applyProviderUpdate, SettingsStore, SettingsValidationError, validateSettings } from "./settings.js";
 import { checkProxies, healthyKeyCount, importProxyLists, importSocksLists, loadPoolState, mintFromProxies, refreshKeyStatus, savePoolState } from "./proxy-pool.js";
 import type {
@@ -66,6 +67,11 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     }
   });
   const fetchImpl = options.fetchImpl || fetch;
+  const huggingFaceExporter = new HuggingFaceExporter({
+    getSettings: () => store.get(),
+    fetchImpl,
+    conversationsFile: conversationsFilePath
+  });
   const errorLog = options.errorLog ?? new ErrorLog();
   const plugins = options.plugins ?? new PluginRegistry();
   const health = new Map<string, ProviderHealth>();
@@ -286,6 +292,23 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     if (!authorize(request, reply)) return reply;
     await clearConversations();
     return { ok: true };
+  });
+
+  app.get("/admin/export/huggingface", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    return huggingFaceExporter.getConfig();
+  });
+
+  app.put("/admin/export/huggingface", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    await store.updateHuggingFace(request.body);
+    return huggingFaceExporter.getConfig();
+  });
+
+  app.post("/admin/export/huggingface", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    const status = await huggingFaceExporter.start();
+    return reply.code(202).send({ ok: true, ...status });
   });
 
   app.get<{ Querystring: { limit?: string } }>("/admin/errors", async (request, reply) => {
@@ -530,6 +553,9 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
 
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof SettingsValidationError) {
+      return reply.code(error.statusCode).send({ error: { message: error.message, type: "validation_error" } });
+    }
+    if (error instanceof ExportConfigurationError) {
       return reply.code(error.statusCode).send({ error: { message: error.message, type: "validation_error" } });
     }
     const rawStatusCode = (error as { statusCode?: unknown }).statusCode;

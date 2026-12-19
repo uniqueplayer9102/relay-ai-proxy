@@ -8,8 +8,10 @@ import {
 } from "./constants.js";
 import { REASONING_EFFORTS, type ReasoningEffort } from "./reasoning.js";
 import type {
+  HuggingFaceSettings,
   KeyLimits,
   ProviderSettings,
+  PublicHuggingFaceSettings,
   PublicSettings,
   Settings,
   SettingsUpdate
@@ -75,6 +77,44 @@ function numberInRange(value: unknown, name: string, min: number, max: number): 
     throw new SettingsValidationError(`${name} must be an integer between ${min} and ${max}.`);
   }
   return value;
+}
+
+const HUGGING_FACE_REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}\/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
+
+function huggingFacePath(value: unknown): string {
+  const raw = text(value, "huggingFace.path", 300);
+  if (raw.includes("\\") || raw.startsWith("/") || raw.split("/").some((part) => !part || part === "." || part === "..")) {
+    throw new SettingsValidationError("huggingFace.path must be a relative repository path without backslashes, empty segments or ..");
+  }
+  return raw;
+}
+
+/** Merge a Hugging Face export configuration. Tokens are replace-only. */
+export function parseHuggingFaceConfig(value: unknown, current?: HuggingFaceSettings): HuggingFaceSettings {
+  const input = object(value, "huggingFace");
+  const repoId = text(input.repoId, "huggingFace.repoId", 200);
+  if (!HUGGING_FACE_REPO.test(repoId)) {
+    throw new SettingsValidationError("huggingFace.repoId must look like username/dataset-name.");
+  }
+  const path = input.path === undefined ? current?.path ?? "conversations.jsonl" : huggingFacePath(input.path);
+  const isPrivate = input.private === undefined ? current?.private ?? true : boolean(input.private, "huggingFace.private");
+  const create = input.create === undefined ? current?.create ?? true : boolean(input.create, "huggingFace.create");
+  let token = current?.token;
+  if (input.token !== undefined) {
+    token = input.token === null || input.token === "" ? undefined : text(input.token, "huggingFace.token", 4000);
+  }
+  return { repoId, path, private: isPrivate, create, ...(token ? { token } : {}) };
+}
+
+export function publicHuggingFace(config: HuggingFaceSettings | undefined): PublicHuggingFaceSettings | undefined {
+  if (!config) return undefined;
+  return {
+    repoId: config.repoId,
+    path: config.path,
+    private: config.private,
+    create: config.create,
+    hasToken: Boolean(config.token)
+  };
 }
 
 function validateBaseUrl(value: unknown, name: string, required: boolean): string {
@@ -264,6 +304,11 @@ export function validateSettings(input: unknown): Settings {
     return value.trim();
   });
 
+  let huggingFace: HuggingFaceSettings | undefined;
+  if (root.huggingFace !== undefined) {
+    huggingFace = parseHuggingFaceConfig(root.huggingFace);
+  }
+
   let reasoningEffort: ReasoningEffort | undefined;
   if (rawServer.reasoningEffort !== undefined && rawServer.reasoningEffort !== null && rawServer.reasoningEffort !== "") {
     if (typeof rawServer.reasoningEffort !== "string" || !REASONING_EFFORTS.includes(rawServer.reasoningEffort as ReasoningEffort)) {
@@ -284,7 +329,8 @@ export function validateSettings(input: unknown): Settings {
     models,
     proxies: [...new Set(proxies)],
     modelCatalogs,
-    modelAvailability
+    modelAvailability,
+    ...(huggingFace === undefined ? {} : { huggingFace })
   };
 }
 
@@ -457,8 +503,24 @@ export class SettingsStore {
       models: settings.models,
       proxies: settings.proxies || [],
       modelCatalogs: settings.modelCatalogs || {},
-      modelAvailability: settings.modelAvailability || {}
+      modelAvailability: settings.modelAvailability || {},
+      ...(publicHuggingFace(settings.huggingFace) === undefined ? {} : { huggingFace: publicHuggingFace(settings.huggingFace) })
     };
+  }
+
+  /** Save the Hugging Face export target. A new token replaces the saved one; empty clears it. */
+  async updateHuggingFace(input: unknown): Promise<PublicHuggingFaceSettings> {
+    const operation = this.saveQueue.then(async () => {
+      const next = this.get();
+      next.huggingFace = parseHuggingFaceConfig(input, next.huggingFace);
+      const validated = validateSettings(next);
+      await writeSettings(validated, this.filePath);
+      this.settings = validated;
+      this.revision += 1;
+      return publicHuggingFace(this.get().huggingFace) as PublicHuggingFaceSettings;
+    });
+    this.saveQueue = operation.catch(() => undefined);
+    return operation;
   }
 
   /** Wait for queued settings writes before a restart or shutdown. */

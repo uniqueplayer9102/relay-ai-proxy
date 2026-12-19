@@ -85,6 +85,27 @@ export interface ServerSettings {
   reasoningEffort?: ReasoningEffort;
 }
 
+export interface HuggingFaceSettings {
+  /** Dataset repo, for example username/relay-chats. */
+  repoId: string;
+  /** Path inside the repo. */
+  path: string;
+  /** Create the repo as private when it does not exist. */
+  private: boolean;
+  /** Try to create the repo when it does not exist. */
+  create: boolean;
+  /** Optional saved token. Never returned to the browser. */
+  token?: string;
+}
+
+export interface PublicHuggingFaceSettings {
+  repoId: string;
+  path: string;
+  private: boolean;
+  create: boolean;
+  hasToken: boolean;
+}
+
 export interface Settings {
   server: ServerSettings;
   providers: Record<string, ProviderSettings>;
@@ -93,6 +114,8 @@ export interface Settings {
   proxies?: string[];
   modelCatalogs?: Record<string, string[]>;
   modelAvailability?: Record<string, Record<string, boolean>>;
+  /** Optional Hugging Face chat-log export target. */
+  huggingFace?: HuggingFaceSettings;
 }
 
 export interface PublicProviderSettings extends Omit<ProviderSettings, "apiKey" | "apiKeys" | "disabledKeys" | "keyLimits"> {
@@ -109,6 +132,7 @@ export interface PublicSettings {
   proxies: string[];
   modelCatalogs?: Record<string, string[]>;
   modelAvailability?: Record<string, Record<string, boolean>>;
+  huggingFace?: PublicHuggingFaceSettings;
   usage?: UsageSnapshot;
 }
 

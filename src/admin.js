@@ -10,17 +10,16 @@ const providerLabels = {
   cloudflare: ["Cloudflare Workers AI", "CF"]
 };
 const viewMeta = {
-  overview: ["WORKSPACE", "Overview", "Everything you need to run your AI gateway."],
-  providers: ["CONNECTIONS", "Providers", "Connect your upstream AI services."],
-  models: ["ROUTING", "Models", "One public name, multiple resilient routes."],
-  errors: ["OBSERVABILITY", "Errors", "Recent upstream and server failures."],
-  proxies: ["NETWORK", "Proxies", "Proxy pool used to mint free provider keys."],
-  chats: ["ARCHIVE", "Chats", "Saved prompts and replies that passed through the proxy."],
-  settings: ["CONFIGURATION", "Settings", "Control access and server behavior."]
+  overview: ["Overview", "Totals, keys, usage and recent traffic."],
+  providers: ["Providers", "Upstream services, keys and limits."],
+  models: ["Models", "Public names and fallback routes."],
+  errors: ["Logs", "Recent upstream and server failures."],
+  proxies: ["Proxies", "IPs used to mint provider keys."],
+  chats: ["Chats", "Saved prompts and replies relayed by the proxy."],
+  settings: ["Settings", "Networking, reasoning, appearance and access."]
 };
 
 const THEME_KEY = "relay_theme";
-const systemDark = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 
 function storedTheme() {
   try {
@@ -31,21 +30,22 @@ function storedTheme() {
 
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
-  const button = $("#theme-toggle");
-  if (!button) return;
   const next = theme === "dark" ? "light" : "dark";
-  button.textContent = next === "dark" ? "Dark mode" : "Light mode";
-  button.title = `Switch to ${next} mode`;
-  button.setAttribute("aria-label", `Switch to ${next} mode`);
+  for (const button of $$("[data-theme-toggle]")) {
+    button.textContent = next === "dark" ? "Dark mode" : "Light mode";
+    button.title = `Switch to ${next} mode`;
+    button.setAttribute("aria-label", `Switch to ${next} mode`);
+  }
 }
 
-applyTheme(storedTheme() || (systemDark?.matches ? "dark" : "light"));
-$("#theme-toggle")?.addEventListener("click", () => {
-  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  try { localStorage.setItem(THEME_KEY, next); } catch { /* storage can be blocked */ }
-  applyTheme(next);
-});
-systemDark?.addEventListener?.("change", event => { if (!storedTheme()) applyTheme(event.matches ? "dark" : "light"); });
+applyTheme(storedTheme() || "dark");
+for (const button of $$("[data-theme-toggle]")) {
+  button.addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    try { localStorage.setItem(THEME_KEY, next); } catch { /* storage can be blocked */ }
+    applyTheme(next);
+  });
+}
 
 let settings = null;
 let health = {};
@@ -151,20 +151,62 @@ function renderAll() {
   renderServerSettings();
 }
 
+function number(value) {
+  const count = Number(value) || 0;
+  return count >= 1000 ? `${(count / 1000).toFixed(count >= 10000 ? 0 : 1)}k` : String(count);
+}
+
 function renderOverview() {
   const modelEntries = Object.entries(settings.models);
+  const providerEntries = Object.entries(settings.providers);
+  const enabledProviders = providerEntries.filter(([, provider]) => provider.enabled).length;
+  let keys = 0;
+  let disabledKeys = 0;
+  for (const [, provider] of providerEntries) {
+    keys += provider.apiKeyCount || 0;
+    disabledKeys += (provider.keyStates || []).filter(state => state?.disabled).length;
+  }
   $("#stat-models").textContent = modelEntries.length;
-  const enabledProviders = Object.values(settings.providers).filter(provider => provider.enabled).length;
-  $("#stat-providers").textContent = enabledProviders;
-  $("#stat-provider-caption").textContent = `of ${Object.keys(settings.providers).length} providers enabled`;
+  $("#stat-providers").textContent = `${enabledProviders}/${providerEntries.length}`;
   $("#stat-routes").textContent = modelEntries.reduce((count, [, routes]) => count + routes.filter(route => route.enabled).length, 0);
-  $("#base-url").value = `${location.origin}/v1`;
-  $("#overview-providers").innerHTML = Object.entries(settings.providers).map(([name, provider]) => {
-    const state = health[name]?.state || "unknown";
-    const message = !provider.enabled ? "Disabled" : health[name]?.message || "No connection test yet";
-    const label = !provider.enabled ? "Disabled" : state === "online" ? "Online" : state === "warning" ? "Repeated errors" : state === "offline" ? "Check failed" : "Not tested";
-    return `<div class="health-item"><span class="status-dot ${provider.enabled ? state : "unknown"}"></span><div><strong>${escapeHtml(providerLabel(name))}</strong><small title="${escapeHtml(message)}">${escapeHtml(message)}</small></div><span class="health-state">${label}</span></div>`;
-  }).join("");
+  $("#stat-keys").textContent = disabledKeys ? `${keys} / ${disabledKeys} off` : String(keys);
+  $("#stat-provider-caption").textContent = `${enabledProviders} of ${providerEntries.length} providers enabled.`;
+  const top = Object.entries(settings.usage?.models || {})
+    .sort((a, b) => (b[1].rpd - a[1].rpd) || (b[1].rpm - a[1].rpm) || (b[1].tpd - a[1].tpd))
+    .slice(0, 6);
+  const head = '<div class="row-head top-model-grid"><span>Model</span><span class="num">RPM</span><span class="num">RPD</span><span class="num">TPD</span></div>';
+  $("#overview-top-models").innerHTML = head + (top.length ? top.map(([name, usage]) => `<div class="data-row top-model-grid"><span class="strong mono" title="${escapeHtml(name)}">${escapeHtml(name)}</span><span class="num">${number(usage.rpm)}</span><span class="num">${number(usage.rpd)}</span><span class="num">${number(usage.tpd)}</span></div>`).join("") : '<div class="data-empty">No usage yet. Send a request through the proxy.</div>');
+}
+
+function renderOverviewActivity(conversations) {
+  const head = '<div class="row-head activity-grid"><span>Time</span><span>Model</span><span>Provider</span><span class="num">Status</span><span class="num">ms</span></div>';
+  $("#overview-activity").innerHTML = head + (conversations.length ? conversations.map(chat => {
+    const status = Number(chat.status) || 0;
+    return `<div class="data-row activity-grid"><span class="dim mono">${escapeHtml(new Date(chat.at).toLocaleTimeString())}</span><span class="strong mono" title="${escapeHtml(chat.preview || "")}">${escapeHtml(chat.model)}</span><span class="dim">${escapeHtml(chat.provider)}</span><span class="num status-code ${status >= 500 || !status ? "bad" : status >= 400 ? "warn" : "ok"}">${status || "ERR"}</span><span class="num">${escapeHtml(chat.durationMs)}</span></div>`;
+  }).join("") : '<div class="data-empty">No chats recorded yet.</div>');
+}
+
+function renderOverviewErrors(errors) {
+  const head = '<div class="row-head overview-error-grid"><span>Status</span><span>Provider</span><span>Message</span><span class="num">Time</span></div>';
+  $("#overview-errors").innerHTML = head + (errors.length ? errors.map(error => {
+    const status = Number(error.status) || 0;
+    return `<div class="data-row overview-error-grid"><span class="status-code ${status >= 500 || !status ? "bad" : "warn"}">${status || "ERR"}</span><span class="dim">${escapeHtml(error.provider || "proxy")}</span><span class="strong" title="${escapeHtml(error.message)}">${escapeHtml(error.message)}</span><span class="num dim">${escapeHtml(new Date(error.timestamp).toLocaleTimeString())}</span></div>`;
+  }).join("") : '<div class="data-empty">No errors logged.</div>');
+}
+
+async function loadOverviewData() {
+  try {
+    const [chats, errors] = await Promise.all([
+      api("/admin/conversations?limit=8&offset=0"),
+      api("/admin/errors?limit=6")
+    ]);
+    $("#stat-chats").textContent = number(chats.total);
+    $("#stat-errors").textContent = errors.data.length;
+    renderOverviewActivity(chats.conversations || []);
+    renderOverviewErrors(errors.data || []);
+  } catch (error) {
+    $("#overview-activity").innerHTML = `<div class="data-empty">Could not load activity: ${escapeHtml(error.message)}</div>`;
+  }
 }
 
 function limitInputsHtml(attr, limits = {}, label = "") {
@@ -191,41 +233,87 @@ function savedKeyRowHtml(index, state = { disabled: false }) {
   const disabled = Boolean(state.disabled);
   const when = state.disabledAt ? new Date(state.disabledAt).toLocaleString() : "";
   const source = state.source === "auto" ? "automatic" : "manual";
-  return `<div class="saved-key-row ${disabled ? "disabled" : ""}" data-key-index="${index}">
-    <div class="saved-key-top"><label class="field"><span>Key ${index + 1} · saved</span><input type="password" data-replace-key autocomplete="new-password" placeholder="Replace saved key (optional)"></label><label class="key-toggle"><input type="checkbox" data-key-enabled ${disabled ? "" : "checked"}> Enabled</label></div>
-    ${disabled ? `<p class="key-disabled-note">Disabled ${escapeHtml(when)} · ${escapeHtml(source)} · ${escapeHtml(state.reason || "No reason saved.")}</p>` : ""}
-    ${limitInputsHtml("data-key-limit", state.limits || {})}
-    <p class="key-usage">Used now: ${escapeHtml(usageText(state.usage))}</p>
-    <label class="key-remove"><input type="checkbox" data-remove-key> Remove</label>
+  return `<div class="key-row ${disabled ? "disabled" : ""}" data-key-index="${index}">
+    <span class="key-num">${index + 1}</span>
+    <label class="key-replace"><input type="password" data-replace-key autocomplete="new-password" placeholder="Replace key"></label>
+    <label class="key-enabled"><input type="checkbox" data-key-enabled ${disabled ? "" : "checked"}> On</label>
+    <span class="key-usage mono">${escapeHtml(usageText(state.usage))}</span>
+    <label class="key-remove"><input type="checkbox" data-remove-key aria-label="Remove key ${index + 1}"> Remove</label>
+    ${disabled ? `<span class="key-note">Disabled ${escapeHtml(when)} · ${escapeHtml(source)} · ${escapeHtml(state.reason || "No reason saved.")}</span>` : ""}
+    <div class="key-sub">${limitInputsHtml("data-key-limit", state.limits || {})}</div>
   </div>`;
+}
+
+function providerStatus(name, provider) {
+  if (!provider.enabled) return { dot: "", label: "disabled", pill: "" };
+  const state = health[name]?.state || "unknown";
+  if (state === "online") return { dot: "online", label: "online", pill: "online" };
+  if (state === "warning") return { dot: "warning", label: "errors", pill: "warning" };
+  if (state === "offline") return { dot: "offline", label: "check failed", pill: "offline" };
+  return { dot: "", label: "not tested", pill: "" };
+}
+
+function providerEndpointLabel(provider) {
+  if (provider.baseUrl) {
+    try { return new URL(provider.baseUrl).host; } catch { return provider.baseUrl; }
+  }
+  return provider.accountId ? "cloudflare workers ai" : "no endpoint yet";
 }
 
 function renderProviders() {
   $("#providers-list").innerHTML = Object.entries(settings.providers).map(([name, provider]) => {
     const label = providerLabel(name);
-    const initials = providerLabels[name]?.[1] || name.slice(0, 2).toUpperCase();
     const id = safeId(name);
+    const status = providerStatus(name, provider);
+    const usage = settings.usage?.providers?.[name] || {};
+    const disabledKeys = (provider.keyStates || []).filter(state => state?.disabled).length;
+    const statusDetail = !provider.enabled ? "disabled" : health[name]?.message || "not tested";
     return `<article class="provider-card" data-provider-card="${escapeHtml(name)}">
-      <div class="provider-header"><div class="provider-logo">${escapeHtml(initials)}</div><div class="provider-title"><h3>${escapeHtml(label)}</h3><span>${name === "cloudflare" ? "Account-scoped OpenAI-compatible API" : "OpenAI-compatible provider"}</span></div><span class="key-badge ${provider.hasApiKey ? "" : "missing"}">${provider.hasApiKey ? "KEY SAVED" : "KEY MISSING"}</span></div>
-      <label class="toggle-row"><span>Enable this provider</span><span class="switch"><input type="checkbox" data-field="enabled" ${provider.enabled ? "checked" : ""}><span class="switch-track"></span></span></label>
-      <label class="field"><span>Title</span><input data-field="title" maxlength="120" value="${escapeHtml(provider.title || label)}"></label>
-      <label class="field"><span>Description · optional</span><textarea data-field="description" rows="2" maxlength="2000">${escapeHtml(provider.description || "")}</textarea></label>
-      <div class="form-grid two"><label class="field"><span>Visibility</span><select data-field="visibility"><option value="public" ${provider.visibility !== "private" ? "selected" : ""}>Public · listed</option><option value="private" ${provider.visibility === "private" ? "selected" : ""}>Private · unlisted</option></select></label><label class="field"><span>Upstream API</span><select data-field="upstreamApi"><option value="" ${!provider.upstreamApi ? "selected" : ""}>Any compatible endpoint</option><option value="chat/completions" ${provider.upstreamApi === "chat/completions" ? "selected" : ""}>Chat Completions</option><option value="responses" ${provider.upstreamApi === "responses" ? "selected" : ""}>Responses</option><option value="anthropic" ${provider.upstreamApi === "anthropic" ? "selected" : ""}>Anthropic Messages · translated</option></select></label></div>
-      <label class="toggle-row"><span>Accept Chat Completions · translate to Responses</span><input type="checkbox" data-field="chatViaResponses" ${provider.chatViaResponses ? "checked" : ""} ${provider.upstreamApi === "responses" ? "" : "disabled"}></label>
-      ${provider.fixedModel ? `<div class="locked-model"><span>EXCLUSIVELY LOCKED MODEL</span><code>${escapeHtml(provider.fixedModel)}</code></div>` : ""}
-      ${name === "cloudflare" ? `<label class="field"><span>Cloudflare account ID</span><input data-field="accountId" value="${escapeHtml(provider.accountId || "")}" autocomplete="off" placeholder="Your Cloudflare account ID"><small>The OpenAI-compatible Workers AI URL is generated automatically.</small></label>` : `<label class="field"><span>Endpoint URL or base URL</span><input data-field="baseUrl" value="${escapeHtml(provider.baseUrl)}" autocomplete="url" spellcheck="false"></label>`}
-      <details class="key-pool"><summary class="key-pool-summary">API key pool <span class="key-pool-count">${provider.apiKeyCount || 0} saved</span></summary><p class="fine-print">One key is assigned per response and released when it finishes. Concurrent responses rotate across keys; if every key is busy, the least-busy key is still assigned without waiting. Blank fields preserve saved keys.</p>
-      <div class="saved-key-list">${Array.from({ length: provider.apiKeyCount || 0 }, (_, index) => savedKeyRowHtml(index, (provider.keyStates || [])[index])).join("")}</div>
-      <label class="field"><span>Add API keys · one per line</span><textarea data-add-keys rows="3" autocomplete="off" spellcheck="false" placeholder="Paste new keys here"></textarea><small>New keys are not shown again after saving. Up to 1000 keys per provider.</small></label></details>
-      <label class="field"><span>Authentication</span><select data-field="authHeader"><option value="Bearer" ${provider.authHeader === "Bearer" ? "selected" : ""}>Bearer token</option><option value="None" ${provider.authHeader === "None" ? "selected" : ""}>No authentication</option></select></label>
-      <div class="limit-panel"><div class="limit-title"><strong>Default limits</strong><span>Provider usage: ${escapeHtml(usageText(settings.usage?.providers?.[name]))}</span></div>${limitInputsHtml("data-provider-limit", provider.limits || {})}<small>Keys without their own limit use the model route limit, then these provider defaults.</small></div>
-      <div class="provider-warning" data-provider-warning="${escapeHtml(name)}" hidden></div>
-      <div class="provider-footer"><button class="button secondary small" data-test-provider="${escapeHtml(name)}">Test connection</button><span class="connection-result" data-provider-result="${id}">${name === "cloudflare" ? "Tests Cloudflare model search; no generation credits used." : "Tests GET /models; no generation credits used."}</span></div>
-      <div class="provider-delete"><button class="button danger small" data-delete-provider="${escapeHtml(name)}">Remove provider</button><small>Also removes its routes and catalog when saved.</small></div>
+      <div class="provider-row provider-grid">
+        <div class="provider-main"><div><span class="provider-name">${escapeHtml(label)}${provider.hasApiKey ? "" : ' <span class="provider-status-text">key missing</span>'}</span><span class="provider-url">${escapeHtml(providerEndpointLabel(provider))} · ${escapeHtml(name)}</span></div></div>
+        <div class="provider-status-cell"><span class="status-label" title="${escapeHtml(statusDetail)}"><span class="status-dot ${status.dot}"></span>${status.label}</span></div>
+        <span class="num col-keys">${provider.apiKeyCount || 0}${disabledKeys ? `<span class="provider-status-text"> / ${disabledKeys} off</span>` : ""}</span>
+        <span class="num col-rpm">${number(usage.rpm)}</span>
+        <span class="num col-rpd">${number(usage.rpd)}</span>
+        <span class="num col-tpd">${number(usage.tpd)}</span>
+        <label class="switch" title="Enable provider"><input type="checkbox" data-field="enabled" aria-label="Enable ${escapeHtml(label)}" ${provider.enabled ? "checked" : ""}><span class="switch-track"></span></label>
+        <div class="provider-actions"><button class="button ghost small" data-provider-edit aria-expanded="false" type="button">Edit</button></div>
+      </div>
+      <div class="provider-editor" hidden>
+        <div class="editor-grid">
+          <label class="field"><span>Title</span><input data-field="title" maxlength="120" value="${escapeHtml(provider.title || label)}"></label>
+          <label class="field"><span>Description</span><input data-field="description" maxlength="2000" value="${escapeHtml(provider.description || "")}"></label>
+          <label class="field"><span>Visibility</span><select data-field="visibility"><option value="public" ${provider.visibility !== "private" ? "selected" : ""}>Public · listed</option><option value="private" ${provider.visibility === "private" ? "selected" : ""}>Private · unlisted</option></select></label>
+          <label class="field"><span>Upstream API</span><select data-field="upstreamApi"><option value="" ${!provider.upstreamApi ? "selected" : ""}>Any compatible endpoint</option><option value="chat/completions" ${provider.upstreamApi === "chat/completions" ? "selected" : ""}>Chat Completions</option><option value="responses" ${provider.upstreamApi === "responses" ? "selected" : ""}>Responses</option><option value="anthropic" ${provider.upstreamApi === "anthropic" ? "selected" : ""}>Anthropic Messages · translated</option></select></label>
+          <label class="field"><span>Authentication</span><select data-field="authHeader"><option value="Bearer" ${provider.authHeader === "Bearer" ? "selected" : ""}>Bearer token</option><option value="None" ${provider.authHeader === "None" ? "selected" : ""}>No authentication</option></select></label>
+          ${name === "cloudflare"
+            ? `<label class="field"><span>Cloudflare account ID</span><input data-field="accountId" value="${escapeHtml(provider.accountId || "")}" autocomplete="off" placeholder="Account ID"><small>The Workers AI URL is generated automatically.</small></label>`
+            : `<label class="field"><span>Endpoint URL</span><input data-field="baseUrl" value="${escapeHtml(provider.baseUrl)}" autocomplete="url" spellcheck="false"></label>`}
+        </div>
+        <label class="toggle-row"><span>Accept Chat Completions and translate to Responses</span><span class="switch"><input type="checkbox" data-field="chatViaResponses" ${provider.chatViaResponses ? "checked" : ""} ${provider.upstreamApi === "responses" ? "" : "disabled"}><span class="switch-track"></span></span></label>
+        ${provider.fixedModel ? `<div class="locked-model"><span>Fixed model</span><code>${escapeHtml(provider.fixedModel)}</code></div>` : ""}
+        <details class="key-pool"><summary class="key-pool-summary">API keys <span class="key-pool-count">${provider.apiKeyCount || 0} saved</span></summary><p class="fine-print">One key is assigned per response and released when it finishes. Blank replace fields keep saved keys.</p>
+        <div class="key-table"><div class="key-head"><span>#</span><span>Key</span><span>Status</span><span>Usage now</span><span></span></div>${Array.from({ length: provider.apiKeyCount || 0 }, (_, index) => savedKeyRowHtml(index, (provider.keyStates || [])[index])).join("")}</div>
+        <label class="field"><span>Add keys, one per line</span><textarea data-add-keys rows="2" autocomplete="off" spellcheck="false" placeholder="Paste new keys here"></textarea><small>New keys are not shown again. Up to 1000 keys per provider.</small></label></details>
+        <div class="limit-block"><div class="limit-title"><strong>Default limits</strong><span>Used now: ${escapeHtml(usageText(usage))}</span></div>${limitInputsHtml("data-provider-limit", provider.limits || {})}<small class="fine-print">A key without its own limit uses the route limit, then these provider defaults.</small></div>
+        <div class="provider-warning" data-provider-warning="${escapeHtml(name)}" hidden></div>
+        <div class="provider-footer"><button class="button secondary small" data-test-provider="${escapeHtml(name)}" type="button">Test connection</button><span class="connection-result" data-provider-result="${id}">${name === "cloudflare" ? "Tests Cloudflare model search; no generation credits used." : "Tests GET /models; no generation credits used."}</span><button class="button danger small" data-delete-provider="${escapeHtml(name)}" type="button">Remove provider</button></div>
+      </div>
     </article>`;
   }).join("");
   updateProviderWarnings();
 }
+
+document.addEventListener("click", event => {
+  const toggle = event.target.closest("[data-provider-edit]");
+  if (!toggle) return;
+  const card = toggle.closest("[data-provider-card]");
+  const editor = $(".provider-editor", card);
+  if (!editor) return;
+  editor.hidden = !editor.hidden;
+  toggle.textContent = editor.hidden ? "Edit" : "Close";
+  toggle.setAttribute("aria-expanded", String(!editor.hidden));
+});
 
 function updateProviderWarnings() {
   for (const [name, state] of Object.entries(health)) {
@@ -296,7 +384,7 @@ function renderProviderModelCatalog() {
   if (!Object.keys(settings.providers).length) {
     $("#catalog-tabs").innerHTML = "";
     $("#catalog-summary").textContent = "No providers configured.";
-    $("#provider-model-catalog").innerHTML = '<div class="empty-state">Add a provider to start routing models.</div>';
+    $("#provider-model-catalog").innerHTML = '<div class="data-empty">Add a provider to start routing models.</div>';
     $("#refresh-catalog").disabled = true;
     return;
   }
@@ -311,7 +399,7 @@ function renderProviderModelCatalog() {
   $("#provider-model-catalog").innerHTML = models.length ? models.map(model => {
     const available = catalogEnabled(activeCatalogProvider, model);
     return `<div class="catalog-model-row"><div><code>${escapeHtml(model)}</code><span class="catalog-model-state">${available ? "Enabled" : "Disabled"}</span></div><button class="button ghost small" data-catalog-rename="${escapeHtml(model)}">Rename public ID</button><button class="button ghost small" data-catalog-route="${escapeHtml(model)}">Add route</button><label class="switch" title="Enable ${escapeHtml(model)}"><input type="checkbox" data-catalog-model="${escapeHtml(model)}" aria-label="Enable ${escapeHtml(model)}" ${available ? "checked" : ""}><span class="switch-track"></span></label></div>`;
-  }).join("") : `<div class="empty-state">${all.length ? "No matching models." : "No catalog yet. Add your provider key, then click Fetch models. The provider must support GET /models."}</div>`;
+  }).join("") : `<div class="data-empty">${all.length ? "No matching models." : "No catalog yet. Add your provider key, then click Fetch models. The provider must support GET /models."}</div>`;
 }
 
 function renderCatalogs() {
@@ -340,16 +428,17 @@ function updateRoutePriorities(card) {
     $(".route-priority", row).textContent = String(index + 1).padStart(2, "0");
   });
   const count = $$(".route-row", card).length;
-  $(".model-route-count", card).textContent = `${count} route${count === 1 ? "" : "s"} · first available wins`;
+  $(".model-route-count", card).textContent = String(count);
 }
 
 function modelCardHtml(publicModel, routes, index) {
+  const usage = settings.usage?.models?.[publicModel] || {};
   return `<article class="model-card">
-    <header class="model-card-header"><span class="model-index">${String(index + 1).padStart(2, "0")}</span><div class="model-heading"><h3 class="model-title">${escapeHtml(publicModel)}</h3><span class="model-route-count"></span><span class="model-usage">Used now: ${escapeHtml(usageText(settings.usage?.models?.[publicModel]))}</span></div><button class="button danger small" data-delete-model>Delete</button></header>
-    <div class="model-card-body"><label class="field public-model-field"><span>Public model ID · rename for users</span><input class="model-public" value="${escapeHtml(publicModel)}" spellcheck="false" placeholder="e.g. my-fast-model"><small>Clients send this name in their OpenAI-compatible request.</small></label>
-      <div class="routes-label"><strong>Provider fallback chain</strong><span>Use arrows to change priority</span></div>
+    <header class="model-card-header"><h3 class="model-title" title="${escapeHtml(publicModel)}">${escapeHtml(publicModel)}</h3><span class="model-route-count"></span><span class="num model-usage">${number(usage.rpm)}</span><span class="num model-usage">${number(usage.rpd)}</span><span class="num model-usage">${number(usage.tpd)}</span><button class="button danger small" data-delete-model type="button">Delete</button></header>
+    <div class="model-card-body"><label class="field public-model-field"><span>Public model ID</span><input class="model-public" value="${escapeHtml(publicModel)}" spellcheck="false" placeholder="my-fast-model"><small>Clients send this name in their request.</small></label>
+      <div class="routes-label"><strong>Fallback routes · first available wins</strong><span>Arrows change priority</span></div>
       <div class="routes-list">${routes.map(route => routeHtml(route)).join("")}</div>
-      <div class="model-card-footer"><p>Retries happen only before response streaming starts.</p><button class="button ghost small" data-add-route>+ Add fallback</button></div>
+      <div class="model-card-footer"><p>Retries happen only before response streaming starts.</p><button class="button ghost small" data-add-route type="button">Add route</button></div>
     </div>
   </article>`;
 }
@@ -358,7 +447,7 @@ function renderModels() {
   renderCatalogs();
   renderProviderModelCatalog();
   const entries = Object.entries(settings.models);
-  $("#models-list").innerHTML = entries.length ? entries.map(([name, routes], index) => modelCardHtml(name, routes, index)).join("") : `<div class="empty-state">No public models yet. Add one to start routing requests.</div>`;
+  $("#models-list").innerHTML = entries.length ? entries.map(([name, routes], index) => modelCardHtml(name, routes, index)).join("") : `<div class="data-empty">No public models yet. Add one to start routing requests.</div>`;
   $$(".model-card").forEach(updateRoutePriorities);
 }
 
@@ -493,19 +582,17 @@ async function testProvider(name, button) {
 
 async function loadErrors() {
   const list = $("#errors-list");
-  list.innerHTML = `<div class="empty-state">Loading errors…</div>`;
+  list.innerHTML = `<div class="data-empty">Loading errors…</div>`;
   try {
     const result = await api("/admin/errors?limit=200");
     list.innerHTML = result.data.length ? result.data.map(error => {
       const status = Number(error.status) || 0;
-      const level = status === 0 || status >= 500 ? "error" : status === 429 ? "warning" : "neutral";
-      return `<article class="error-entry">
-        <span class="error-status ${level}">${status || "ERR"}</span>
-        <div class="error-main"><div class="error-meta"><strong>${escapeHtml(error.provider || "proxy")}</strong>${error.model ? ` · <code>${escapeHtml(error.model)}</code>` : ""}${error.path ? ` · ${escapeHtml(error.path)}` : ""}<time>${escapeHtml(new Date(error.timestamp).toLocaleString())}</time></div><p>${escapeHtml(error.message)}</p>${error.requestId ? `<small>Request ${escapeHtml(error.requestId)}</small>` : ""}</div>
-      </article>`;
-    }).join("") : `<div class="empty-state">No errors logged. That’s a good thing.</div>`;
+      const cls = status === 0 || status >= 500 ? "bad" : "warn";
+      const target = [error.model, error.path].filter(Boolean).join(" · ");
+      return `<div class="data-row log-row"><span class="status-code ${cls}">${status || "ERR"}</span><span class="dim">${escapeHtml(error.provider || "proxy")}</span><span class="log-model mono dim" title="${escapeHtml(target)}">${escapeHtml(target || "—")}</span><span class="message" title="${escapeHtml(error.message)}">${escapeHtml(error.message)}</span><span class="num when">${escapeHtml(new Date(error.timestamp).toLocaleTimeString())}</span></div>`;
+    }).join("") : `<div class="data-empty">No errors logged.</div>`;
   } catch (error) {
-    list.innerHTML = `<div class="empty-state">Could not load errors: ${escapeHtml(error.message)}</div>`;
+    list.innerHTML = `<div class="data-empty">Could not load errors: ${escapeHtml(error.message)}</div>`;
   }
 }
 
@@ -532,13 +619,14 @@ function chatBodyHtml(conversation) {
     reply.content ? `<div class="chat-msg"><span class="chat-role">assistant</span><pre>${escapeHtml(reply.content)}</pre></div>` : "",
     reply.toolCalls ? `<div class="chat-msg"><span class="chat-role">tool calls</span><pre>(tool calls in reply)</pre></div>` : ""
   ].join("");
-  return `${rows}${out || '<div class="empty-state">No reply captured.</div>'}`;
+  return `${rows}${out || '<div class="data-empty">No reply captured.</div>'}`;
 }
 
 function chatSummaryHtml(conversation) {
-  const when = new Date(conversation.at).toLocaleString();
-  const preview = conversation.preview ? ` · ${escapeHtml(conversation.preview)}` : "";
-  return `<details class="chat-item" data-chat-id="${escapeHtml(conversation.id)}"><summary><strong>${escapeHtml(conversation.model)}</strong> · ${escapeHtml(conversation.provider)} · ${escapeHtml(when)} · ${conversation.stream ? "stream" : "sync"} · HTTP ${escapeHtml(conversation.status)} · ${escapeHtml(conversation.durationMs)}ms · ${escapeHtml(conversation.messageCount || 0)} msg${preview}</summary><div class="chat-body" data-chat-body>Loading…</div></details>`;
+  const when = new Date(conversation.at).toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  const status = Number(conversation.status) || 0;
+  const cls = status >= 500 || !status ? "bad" : status >= 400 ? "warn" : "ok";
+  return `<details class="chat-item" data-chat-id="${escapeHtml(conversation.id)}"><summary><strong title="${escapeHtml(conversation.preview || "")}">${escapeHtml(conversation.model)}</strong><span class="chat-provider">${escapeHtml(conversation.provider)}</span><span class="chat-time">${escapeHtml(when)}</span><span class="chat-stream">${conversation.stream ? "stream" : "sync"}</span><span class="num chat-status status-code ${cls}">${status || "ERR"}</span><span class="num chat-ms">${escapeHtml(conversation.durationMs)}</span><span class="num chat-msgs">${escapeHtml(conversation.messageCount || 0)}</span></summary><div class="chat-body" data-chat-body>Loading…</div></details>`;
 }
 
 async function loadChatBody(details) {
@@ -552,7 +640,7 @@ async function loadChatBody(details) {
     body.innerHTML = chatBodyHtml(conversation);
   } catch (error) {
     details.dataset.loaded = "";
-    body.innerHTML = `<div class="empty-state">Could not load chat: ${escapeHtml(error.message)}</div>`;
+    body.innerHTML = `<div class="data-empty">Could not load chat: ${escapeHtml(error.message)}</div>`;
   }
 }
 
@@ -566,15 +654,15 @@ async function loadChats() {
   const summary = $("#chats-summary");
   chatsOffset = 0;
   chatsTotal = 0;
-  list.innerHTML = `<div class="empty-state">Loading conversations…</div>`;
+  list.innerHTML = `<div class="data-empty">Loading conversations…</div>`;
   try {
     const data = await api(`/admin/conversations?limit=${CHAT_PAGE_SIZE}&offset=0`);
     chatsOffset = data.count;
     chatsTotal = data.total;
     if (summary) summary.textContent = `${data.total} saved conversation${data.total === 1 ? "" : "s"} · ${data.file}`;
-    list.innerHTML = data.conversations.length ? data.conversations.map(chatSummaryHtml).join("") : `<div class="empty-state">No conversations saved yet.</div>`;
+    list.innerHTML = data.conversations.length ? data.conversations.map(chatSummaryHtml).join("") : `<div class="data-empty">No conversations saved yet.</div>`;
   } catch (error) {
-    list.innerHTML = `<div class="empty-state">Could not load conversations: ${escapeHtml(error.message)}</div>`;
+    list.innerHTML = `<div class="data-empty">Could not load conversations: ${escapeHtml(error.message)}</div>`;
   } finally {
     updateLoadMoreChats();
   }
@@ -627,15 +715,131 @@ $("#clear-errors").addEventListener("click", async () => {
   }
 });
 
+const HF_TOKEN_SOURCES = {
+  settings: "A saved token is stored in settings.json (hidden here).",
+  env: "Using HF_TOKEN from the server environment.",
+  hfnode: "Using the token saved by hfnode.",
+  none: "No token found. Set HF_TOKEN, sign in with hfnode, or save a token here."
+};
+let hfConfig = null;
+let hfPollTimer = null;
+
+function renderHfStatus(status) {
+  const pill = $("#hf-export-state");
+  const box = $("#hf-export-status");
+  const button = $("#hf-upload");
+  if (!pill || !box || !button) return;
+  const labels = { idle: hfConfig?.repoId ? "ready" : "not configured", running: "uploading", success: "uploaded", error: "error" };
+  const state = status?.state || "idle";
+  pill.className = `state-text${state === "error" ? " bad" : state === "success" ? " good" : ""}`;
+  pill.textContent = labels[state] || "idle";
+  const running = state === "running";
+  button.disabled = running;
+  button.textContent = running ? "Uploading…" : "Upload conversations";
+  box.className = `export-status ${state === "success" ? "success" : state === "error" ? "error" : ""}`;
+  if (running) {
+    box.textContent = status.message || "Uploading conversations.jsonl…";
+    return;
+  }
+  if (state === "success" && status.result) {
+    const result = status.result;
+    const url = /^https?:\/\//.test(result.url || "") ? result.url : "";
+    box.innerHTML = `${escapeHtml(status.message || "Upload finished.")}${url ? ` <a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Open on Hugging Face</a>` : ""}<span class="export-hint">${escapeHtml(result.path)} · ${escapeHtml(String(result.bytes))} bytes${result.commit ? ` · commit ${escapeHtml(result.commit.slice(0, 12))}` : ""}${result.created ? " · repo created" : ""}</span>`;
+    return;
+  }
+  if (state === "error") {
+    box.textContent = status.message || "Upload failed.";
+    return;
+  }
+  box.textContent = hfConfig?.repoId ? "Ready. The upload runs in the background and does not block requests." : "Set a dataset repo, then upload.";
+}
+
+function applyHfConfig(config) {
+  hfConfig = config;
+  $("#hf-repo").value = config.repoId || "";
+  $("#hf-path").value = config.path || "conversations.jsonl";
+  $("#hf-create").checked = config.create !== false;
+  $("#hf-private").checked = config.private !== false;
+  $("#hf-token").value = "";
+  $("#hf-token-source").textContent = HF_TOKEN_SOURCES[config.tokenSource] || HF_TOKEN_SOURCES.none;
+  renderHfStatus(config.status);
+}
+
+function startHfPolling() {
+  clearTimeout(hfPollTimer);
+  hfPollTimer = setTimeout(async () => {
+    try {
+      const config = await api("/admin/export/huggingface");
+      hfConfig = config;
+      renderHfStatus(config.status);
+      if (config.status.state === "running") {
+        startHfPolling();
+      } else if (config.status.state === "success") {
+        toast("Chat log uploaded to Hugging Face.");
+      } else if (config.status.state === "error") {
+        toast(config.status.message || "Hugging Face upload failed.", "error");
+      }
+    } catch (error) {
+      toast(error.message, "error");
+    }
+  }, 1500);
+}
+
+async function loadHfExport(applyFields = true) {
+  try {
+    const config = await api("/admin/export/huggingface");
+    if (applyFields) applyHfConfig(config);
+    else { hfConfig = config; renderHfStatus(config.status); }
+    if (config.status.state === "running") startHfPolling();
+  } catch (error) {
+    toast(`Could not load Hugging Face settings: ${error.message}`, "error");
+  }
+}
+
+$("#hf-save")?.addEventListener("click", async () => {
+  const button = $("#hf-save");
+  button.disabled = true;
+  try {
+    const token = $("#hf-token").value.trim();
+    const config = await api("/admin/export/huggingface", { method: "PUT", body: JSON.stringify({
+      repoId: $("#hf-repo").value.trim(),
+      path: $("#hf-path").value.trim() || "conversations.jsonl",
+      create: $("#hf-create").checked,
+      private: $("#hf-private").checked,
+      ...(token ? { token } : {})
+    }) });
+    applyHfConfig(config);
+    toast("Hugging Face export settings saved.");
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("#hf-upload")?.addEventListener("click", async () => {
+  if (!hfConfig?.repoId) return toast("Save a dataset repo before uploading.", "error");
+  const button = $("#hf-upload");
+  button.disabled = true;
+  try {
+    await api("/admin/export/huggingface", { method: "POST" });
+    renderHfStatus({ state: "running", message: `Uploading conversations.jsonl to ${hfConfig.repoId}…` });
+    startHfPolling();
+  } catch (error) {
+    button.disabled = false;
+    toast(error.message, "error");
+  }
+});
+
 function showView(name) {
   if (!viewMeta[name]) name = "overview";
+  if (name === "overview") void loadOverviewData();
   if (name === "errors") void loadErrors();
   if (name === "proxies") void loadProxies();
-  if (name === "chats") void loadChats();
+  if (name === "chats") { void loadChats(); void loadHfExport(); }
   $$(".view").forEach(view => { view.hidden = view.id !== `view-${name}`; });
   $$(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.viewTarget === name));
-  const [eyebrow, title, description] = viewMeta[name];
-  $("#page-eyebrow").textContent = eyebrow;
+  const [title, description] = viewMeta[name];
   $("#page-title").textContent = title;
   $("#page-description").textContent = description;
   if (location.hash !== `#${name}`) history.replaceState(null, "", `#${name}`);
@@ -995,14 +1199,9 @@ function renderProxies() {
     const cappedMs = (entry.cappedUntil || 0) - now;
     const capped = cappedMs > 0;
     const dot = capped ? "warning" : entry.alive === true ? "online" : entry.alive === false ? "offline" : "unknown";
-    const label = capped ? `capped ${Math.ceil(cappedMs / 60000)}m` : entry.alive === true ? `${entry.latencyMs ?? "?"} ms` : entry.alive === false ? "dead" : "unchecked";
-    const meta = [entry.mintedToday ? `${entry.mintedToday}/10 today` : "", entry.checkedAt ? `checked ${new Date(entry.checkedAt).toLocaleTimeString()}` : ""].filter(Boolean).join(" · ");
-    return `<article class="error-entry">
-      <span class="error-status ${capped ? "warning" : ""}"><span class="status-dot ${dot}"></span> ${escapeHtml(label)}</span>
-      <div class="error-main"><div class="error-meta"><strong>${escapeHtml(proxy)}</strong>${meta ? ` · ${escapeHtml(meta)}` : ""}</div>${entry.lastError ? `<p>${escapeHtml(entry.lastError)}</p>` : ""}</div>
-      <button class="button ghost small" data-proxy-remove="${escapeHtml(proxy)}" type="button">Remove</button>
-    </article>`;
-  }).join("") : `<div class="empty-state">No proxies yet. Add some above or import from the public lists.</div>`;
+    const label = capped ? `capped ${Math.ceil(cappedMs / 60000)}m` : entry.alive === true ? "alive" : entry.alive === false ? "dead" : "unchecked";
+    return `<div class="data-row proxy-row"><span class="proxy-name mono" title="${escapeHtml(proxy)}">${escapeHtml(proxy)}</span><span class="proxy-status status-label"><span class="status-dot ${dot}"></span>${escapeHtml(label)}</span><span class="num">${entry.alive === true ? `${escapeHtml(entry.latencyMs ?? "?")} ms` : "—"}</span><span class="num">${escapeHtml(entry.mintedToday ?? 0)}/10</span><span class="num proxy-meta">${entry.checkedAt ? escapeHtml(new Date(entry.checkedAt).toLocaleTimeString()) : "—"}</span><button class="button ghost small" data-proxy-remove="${escapeHtml(proxy)}" type="button">Remove</button></div>`;
+  }).join("") : `<div class="data-empty">No proxies yet. Add some above or import from the public lists.</div>`;
 }
 
 async function proxyAction(path, body, okMessage) {
