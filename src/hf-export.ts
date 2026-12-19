@@ -1,12 +1,35 @@
 // Hugging Face chat-log export. Uses the vendored hfnode upload code and keeps
 // the upload off the request path, so proxy traffic is never blocked.
 
-import { copyFile, mkdtemp, readFile, rm, stat } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, statfs } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { conversationsFilePath } from "./conversations.js";
 import { HubClient, uploadFiles, type FetchLike } from "./hfnode.js";
 import type { HuggingFaceSettings, Settings } from "./types.js";
+
+const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+/** Snapshots live inside the proxy folder so they share its disk space. */
+export function exportTempRoot(): string {
+  return resolve(projectRoot, "tmp", "hf");
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function lowSpaceMessage(needed: number, available: number): string {
+  return `Not enough free disk space in the export folder. Need ${formatBytes(needed)}, have ${formatBytes(available)}. Free space or delete old chat logs, then try again.`;
+}
+
+async function freeDiskBytes(directory: string): Promise<number> {
+  const info = await statfs(directory);
+  return Number(info.bavail) * Number(info.bsize);
+}
 
 export class ExportConfigurationError extends Error {
   statusCode = 400;
@@ -102,6 +125,10 @@ interface ExporterOptions {
   fetchImpl: FetchLike;
   env?: NodeJS.ProcessEnv;
   conversationsFile?: () => string;
+  /** Folder for the temporary snapshot. Defaults to <proxy folder>/tmp/hf. */
+  exportRoot?: () => string;
+  /** Free-space probe, replaceable in tests. */
+  freeBytes?: (directory: string) => Promise<number>;
 }
 
 export class HuggingFaceExporter {
@@ -110,12 +137,16 @@ export class HuggingFaceExporter {
   private readonly fetchImpl: FetchLike;
   private readonly env: NodeJS.ProcessEnv;
   private readonly conversationsFile: () => string;
+  private readonly exportRoot: () => string;
+  private readonly freeBytes: (directory: string) => Promise<number>;
 
   constructor(options: ExporterOptions) {
     this.getSettings = options.getSettings;
     this.fetchImpl = options.fetchImpl;
     this.env = options.env ?? process.env;
     this.conversationsFile = options.conversationsFile ?? conversationsFilePath;
+    this.exportRoot = options.exportRoot ?? exportTempRoot;
+    this.freeBytes = options.freeBytes ?? freeDiskBytes;
   }
 
   getStatus(): HuggingFaceExportStatus {
@@ -165,9 +196,23 @@ export class HuggingFaceExporter {
       const sourceFile = this.conversationsFile();
       const info = await stat(sourceFile);
       if (!info.isFile() || info.size === 0) throw new Error("conversations.jsonl is empty. Nothing to upload.");
-      snapshotDirectory = await mkdtemp(join(tmpdir(), "relay-hf-export-"));
+      const root = this.exportRoot();
+      await mkdir(root, { recursive: true });
+      let available = Number.POSITIVE_INFINITY;
+      try {
+        available = await this.freeBytes(root);
+      } catch {
+        // If the free-space probe fails, the copy below still reports a clear error.
+      }
+      if (available < info.size) throw new Error(lowSpaceMessage(info.size, available));
+      snapshotDirectory = await mkdtemp(join(root, "export-"));
       const snapshot = join(snapshotDirectory, "conversations.jsonl");
-      await copyFile(sourceFile, snapshot);
+      try {
+        await copyFile(sourceFile, snapshot);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOSPC") throw new Error(lowSpaceMessage(info.size, available));
+        throw error;
+      }
       const size = (await stat(snapshot)).size;
       const [organization, name] = config.repoId.split("/");
       const client = new HubClient({ endpoint, token, fetchImpl: this.fetchImpl });
@@ -198,11 +243,14 @@ export class HuggingFaceExporter {
         }
       };
     } catch (error) {
+      const fullDisk = (error as NodeJS.ErrnoException)?.code === "ENOSPC";
       this.status = {
         state: "error",
         startedAt: this.status.startedAt,
         finishedAt: new Date().toISOString(),
-        message: error instanceof Error ? error.message : "Upload failed."
+        message: fullDisk
+          ? "Not enough free disk space in the export folder. Free space or delete old chat logs, then try again."
+          : error instanceof Error ? error.message : "Upload failed."
       };
     } finally {
       if (snapshotDirectory) await rm(snapshotDirectory, { recursive: true, force: true, maxRetries: 2 }).catch(() => undefined);

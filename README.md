@@ -153,7 +153,7 @@ On the **Chats** page, the **Hugging Face export** card uploads `conversations.j
 - Click **Upload conversations**. The proxy answers at once and uploads in the background through the vendored hfnode Hub protocol (preupload, LFS when the Hub asks for it, then one commit). Proxy traffic keeps flowing.
 - The card shows status, size, commit, and a link to the repo or commit.
 
-The upload reads a temporary snapshot of the log, so new chats can keep appending during the upload. The upload code is vendored from [hfnode](https://github.com/uniqueplayer9102/hfnode) (MIT), so no Python or extra runtime is needed.
+The upload reads a temporary snapshot of the log, so new chats can keep appending during the upload. The snapshot is copied to `tmp/hf` inside the proxy folder, then removed when the upload ends. The proxy checks free space there first and reports a clear error if the copy will not fit. The upload code is vendored from [hfnode](https://github.com/uniqueplayer9102/hfnode) (MIT), so no Python or extra runtime is needed.
 
 Admin API:
 

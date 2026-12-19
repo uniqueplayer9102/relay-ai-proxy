@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
@@ -8,6 +8,7 @@ import { createAnthropicStreamTransform } from "../src/anthropic.js";
 import { DEFAULT_SETTINGS, POLLINATIONS_STEALTH_MODEL, POLLINATIONS_STEALTH_PROVIDER } from "../src/constants.js";
 import { clearConversations, flushConversationWrites, recordConversation } from "../src/conversations.js";
 import { ErrorLog } from "../src/error-log.js";
+import { exportTempRoot } from "../src/hf-export.js";
 import { KeyLeaseManager } from "../src/key-pool.js";
 import { KeyUsageTracker, resolveKeyLimits } from "../src/key-usage.js";
 import { loadPlugins, PluginRegistry } from "../src/plugins.js";
@@ -1284,7 +1285,8 @@ test("Hugging Face export uploads the chat log in the background", async () => {
     }
     throw new Error(`unexpected Hugging Face request: ${url}`);
   };
-  const app = await buildApp(storeFor(), { logger: false, fetchImpl });
+  const exportRoot = join(temporaryDirectory, "export-hf");
+  const app = await buildApp(storeFor(), { logger: false, fetchImpl, exportRoot: () => exportRoot });
   const saved = await app.inject({
     method: "PUT", url: "/admin/export/huggingface", headers: authorization,
     payload: { repoId: "alice/relay-chats", path: "logs/chats.jsonl", private: true, create: true, token: "hf_upload_secret" }
@@ -1318,6 +1320,42 @@ test("Hugging Face export uploads the chat log in the background", async () => {
   assert.ok(commit!.url.includes("/api/datasets/alice/relay-chats/commit/main"));
   const contents = await readFile(process.env.AI_PROXY_CONVERSATIONS_FILE as string, "utf8");
   assert.ok(commit!.init.body.includes(Buffer.from(contents).toString("base64")));
+  assert.deepEqual(await readdir(exportRoot), []);
+  assert.equal(exportTempRoot().endsWith(join("tmp", "hf")), true);
+  assert.equal(exportTempRoot().startsWith(tmpdir()), false);
+  await app.close();
+});
+
+test("Hugging Face export reports low space in its own temp folder", async () => {
+  await clearConversations();
+  await recordConversation({
+    id: "hf-low-space", at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+    upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
+    messages: [{ role: "user", content: "export me" }], response: { content: "exported reply" }
+  });
+  const exportRoot = join(temporaryDirectory, "low-space-hf");
+  const app = await buildApp(storeFor(), {
+    logger: false,
+    exportRoot: () => exportRoot,
+    exportFreeBytes: async () => 16
+  });
+  await app.inject({
+    method: "PUT", url: "/admin/export/huggingface", headers: authorization,
+    payload: { repoId: "alice/relay-chats", token: "hf_space_secret" }
+  });
+  const started = await app.inject({ method: "POST", url: "/admin/export/huggingface", headers: authorization });
+  assert.equal(started.statusCode, 202);
+  let config: any = null;
+  await waitFor(async () => {
+    const status = await app.inject({ method: "GET", url: "/admin/export/huggingface", headers: authorization });
+    config = status.json();
+    return config.status.state !== "running";
+  });
+  assert.equal(config.status.state, "error");
+  assert.match(config.status.message, /Not enough free disk space/);
+  assert.equal(config.status.message.includes("ENOSPC"), false);
+  assert.equal(JSON.stringify(config).includes("hf_space_secret"), false);
+  assert.deepEqual(await readdir(exportRoot), []);
   await app.close();
 });
 

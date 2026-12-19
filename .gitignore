@@ -34,3 +34,6 @@ key-usage.json
 
 # saved chat transcripts
 conversations.jsonl
+
+# temporary export snapshots
+tmp/

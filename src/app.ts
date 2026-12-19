@@ -40,6 +40,10 @@ export interface AppOptions {
   keyUsage?: KeyUsageTracker;
   /** Called after POST /admin/restart has sent its reply. */
   onRestart?: () => Promise<void> | void;
+  /** Override the export snapshot folder, mainly for tests. */
+  exportRoot?: () => string;
+  /** Override the export free-space probe, mainly for tests. */
+  exportFreeBytes?: (directory: string) => Promise<number>;
 }
 
 function tokenMatches(supplied: string | undefined, expected: string): boolean {
@@ -70,7 +74,9 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
   const huggingFaceExporter = new HuggingFaceExporter({
     getSettings: () => store.get(),
     fetchImpl,
-    conversationsFile: conversationsFilePath
+    conversationsFile: conversationsFilePath,
+    ...(options.exportRoot ? { exportRoot: options.exportRoot } : {}),
+    ...(options.exportFreeBytes ? { freeBytes: options.exportFreeBytes } : {})
   });
   const errorLog = options.errorLog ?? new ErrorLog();
   const plugins = options.plugins ?? new PluginRegistry();
