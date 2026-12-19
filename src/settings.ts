@@ -6,7 +6,9 @@ import {
   POLLINATIONS_STEALTH_MODEL,
   POLLINATIONS_STEALTH_PROVIDER
 } from "./constants.js";
+import { REASONING_EFFORTS, type ReasoningEffort } from "./reasoning.js";
 import type {
+  KeyLimits,
   ProviderSettings,
   PublicSettings,
   Settings,
@@ -18,6 +20,12 @@ export const settingsPath = resolve(process.env.AI_PROXY_SETTINGS || resolve(pro
 
 export class SettingsValidationError extends Error {
   statusCode: number = 400;
+}
+
+/** Key-pool ceiling per provider. AI_PROXY_MAX_KEYS raises or lowers it. */
+function maxProviderKeys(): number {
+  const configured = Number(process.env.AI_PROXY_MAX_KEYS);
+  return Number.isInteger(configured) && configured > 0 ? configured : 1000;
 }
 
 function object(value: unknown, name: string): Record<string, unknown> {
@@ -45,6 +53,21 @@ function optionalText(value: unknown, name: string, maxLength: number): string |
 function boolean(value: unknown, name: string): boolean {
   if (typeof value !== "boolean") throw new SettingsValidationError(`${name} must be true or false.`);
   return value;
+}
+
+function parseLimits(value: unknown, name: string): KeyLimits | undefined {
+  if (value === undefined || value === null) return undefined;
+  const input = object(value, name);
+  const limits: KeyLimits = {};
+  for (const field of ["rpm", "rpd", "tpd"] as const) {
+    const limit = input[field];
+    if (limit === undefined || limit === null) continue;
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 1_000_000_000) {
+      throw new SettingsValidationError(`${name}.${field} must be a positive integer.`);
+    }
+    limits[field] = limit;
+  }
+  return Object.keys(limits).length ? limits : undefined;
 }
 
 function numberInRange(value: unknown, name: string, min: number, max: number): number {
@@ -102,8 +125,38 @@ export function validateSettings(input: unknown): Settings {
       .map((key, index) => text(key, `providers.${name}.apiKeys[${index}]`, 4000));
     const apiKey = provider.apiKey ? text(provider.apiKey, `providers.${name}.apiKey`, 4000) : "";
     if (apiKey && !apiKeys.includes(apiKey)) apiKeys.unshift(apiKey);
-    if (new Set(apiKeys).size > 32) {
-      throw new SettingsValidationError(`Provider ${name} cannot have more than 32 API keys.`);
+    if (new Set(apiKeys).size > maxProviderKeys()) {
+      throw new SettingsValidationError(`Provider ${name} cannot have more than ${maxProviderKeys()} API keys.`);
+    }
+    const rawDisabled = provider.disabledKeys === undefined ? [] : provider.disabledKeys;
+    if (!Array.isArray(rawDisabled)) {
+      throw new SettingsValidationError(`providers.${name}.disabledKeys must be an array.`);
+    }
+    const limits = parseLimits(provider.limits, `providers.${name}.limits`);
+    const rawKeyLimits = provider.keyLimits === undefined ? {} : object(provider.keyLimits, `providers.${name}.keyLimits`);
+    const keyLimits: Record<string, KeyLimits> = {};
+    for (const [key, value] of Object.entries(rawKeyLimits)) {
+      if (!apiKeys.includes(key)) continue;
+      const parsed = parseLimits(value, `providers.${name}.keyLimits`);
+      if (parsed) keyLimits[key] = parsed;
+    }
+    const disabledKeys: NonNullable<ProviderSettings["disabledKeys"]> = [];
+    for (const [index, value] of rawDisabled.entries()) {
+      const entry = object(value, `providers.${name}.disabledKeys[${index}]`);
+      if (typeof entry.key !== "string" || !entry.key) {
+        throw new SettingsValidationError(`providers.${name}.disabledKeys[${index}].key must be a non-empty string.`);
+      }
+      if (!apiKeys.includes(entry.key)) continue; // stale entry from an old key edit
+      if (disabledKeys.some((item) => item.key === entry.key)) continue;
+      const disabledAt = typeof entry.disabledAt === "string" && !Number.isNaN(Date.parse(entry.disabledAt))
+        ? new Date(entry.disabledAt).toISOString()
+        : new Date().toISOString();
+      disabledKeys.push({
+        key: entry.key,
+        reason: optionalText(entry.reason, `providers.${name}.disabledKeys[${index}].reason`, 300) ?? "Disabled.",
+        disabledAt,
+        source: entry.source === "auto" ? "auto" : "manual"
+      });
     }
     const accountId = provider.accountId === undefined ? undefined : String(provider.accountId).trim();
     const fixedModel = provider.fixedModel === undefined ? undefined : text(provider.fixedModel, `providers.${name}.fixedModel`, 300);
@@ -132,6 +185,9 @@ export function validateSettings(input: unknown): Settings {
       authHeader,
       ...(accountId === undefined ? {} : { accountId }),
       ...(fixedModel === undefined ? {} : { fixedModel }),
+      ...(disabledKeys.length ? { disabledKeys } : {}),
+      ...(limits === undefined ? {} : { limits }),
+      ...(Object.keys(keyLimits).length ? { keyLimits } : {}),
       ...(title === undefined ? {} : { title }),
       ...(description === undefined ? {} : { description }),
       ...(visibility === undefined ? {} : { visibility }),
@@ -167,7 +223,13 @@ export function validateSettings(input: unknown): Settings {
           `${providerName} only allows ${provider.fixedModel}; received ${model}.`
         );
       }
-      return { provider: providerName, model, enabled: boolean(route.enabled, `models.${publicModel}[${index}].enabled`) };
+      const limits = parseLimits(route.limits, `models.${publicModel}[${index}].limits`);
+      return {
+        provider: providerName,
+        model,
+        enabled: boolean(route.enabled, `models.${publicModel}[${index}].enabled`),
+        ...(limits === undefined ? {} : { limits })
+      };
     });
   }
 
@@ -193,15 +255,34 @@ export function validateSettings(input: unknown): Settings {
     );
   }
 
+  const rawProxies = root.proxies === undefined ? [] : root.proxies;
+  if (!Array.isArray(rawProxies)) throw new SettingsValidationError("proxies must be an array of proxy addresses.");
+  const proxies = rawProxies.map((value, index) => {
+    if (typeof value !== "string" || !value.trim() || value.length > 300 || /\s/.test(value.trim())) {
+      throw new SettingsValidationError(`proxies[${index}] must be a non-empty proxy address (host:port or URL) without spaces.`);
+    }
+    return value.trim();
+  });
+
+  let reasoningEffort: ReasoningEffort | undefined;
+  if (rawServer.reasoningEffort !== undefined && rawServer.reasoningEffort !== null && rawServer.reasoningEffort !== "") {
+    if (typeof rawServer.reasoningEffort !== "string" || !REASONING_EFFORTS.includes(rawServer.reasoningEffort as ReasoningEffort)) {
+      throw new SettingsValidationError(`server.reasoningEffort must be one of: ${REASONING_EFFORTS.join(", " )}, or empty.`);
+    }
+    reasoningEffort = rawServer.reasoningEffort as ReasoningEffort;
+  }
+
   return {
     server: {
       host,
       port: numberInRange(rawServer.port, "server.port", 1, 65535),
       proxyApiKey,
-      timeoutMs: numberInRange(rawServer.timeoutMs, "server.timeoutMs", 1000, 600_000)
+      timeoutMs: numberInRange(rawServer.timeoutMs, "server.timeoutMs", 1000, 600_000),
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort })
     },
     providers,
     models,
+    proxies: [...new Set(proxies)],
     modelCatalogs,
     modelAvailability
   };
@@ -210,11 +291,35 @@ export function validateSettings(input: unknown): Settings {
 /** Apply draft edits without changing saved settings. Indices refer to the original saved pool. */
 export function applyProviderUpdate(current: ProviderSettings, input: unknown, name: string): ProviderSettings {
   const changes = object(input, `providers.${name}`);
-  const { apiKey, apiKeyChanges, apiKeys, ...safeChanges } = changes;
+  const { apiKey, apiKeyChanges, apiKeys, disabledKeys: directDisabled, keyStatusChanges, limits, keyLimits: directKeyLimits, keyLimitChanges, ...safeChanges } = changes;
   if (apiKeys !== undefined) {
     throw new SettingsValidationError(`Use apiKeyChanges to edit providers.${name} keys.`);
   }
-  let keys = [...(current.apiKeys?.length ? current.apiKeys : current.apiKey ? [current.apiKey] : [])];
+  if (directDisabled !== undefined) {
+    throw new SettingsValidationError(`Use keyStatusChanges to edit providers.${name} disabled keys.`);
+  }
+  if (directKeyLimits !== undefined) {
+    throw new SettingsValidationError(`Use keyLimitChanges to edit providers.${name} key limits.`);
+  }
+  let keyLimits: Record<string, KeyLimits> = { ...(current.keyLimits || {}) };
+  const originalKeys = [...(current.apiKeys?.length ? current.apiKeys : current.apiKey ? [current.apiKey] : [])];
+  let keys = [...originalKeys];
+  let disabled = [...(current.disabledKeys || [])];
+  if (keyStatusChanges !== undefined) {
+    if (apiKey !== undefined) throw new SettingsValidationError("Use either apiKey or keyStatusChanges, not both.");
+    const statuses = object(keyStatusChanges, `providers.${name}.keyStatusChanges`);
+    for (const [rawIndex, enabled] of Object.entries(statuses)) {
+      if (!/^(0|[1-9]\d*)$/.test(rawIndex)) throw new SettingsValidationError(`Invalid API key index for provider ${name}.`);
+      if (typeof enabled !== "boolean") throw new SettingsValidationError(`providers.${name}.keyStatusChanges must use true or false.`);
+      const index = numberInRange(Number(rawIndex), `API key index for provider ${name}`, 0, originalKeys.length - 1);
+      const key = originalKeys[index];
+      if (!key) continue;
+      disabled = disabled.filter((entry) => entry.key !== key);
+      if (enabled === true) {
+        disabled.push({ key, reason: "Disabled manually.", disabledAt: new Date().toISOString(), source: "manual" });
+      }
+    }
+  }
   if (apiKey !== undefined) {
     if (apiKey !== null && typeof apiKey !== "string") {
       throw new SettingsValidationError(`providers.${name}.apiKey must be a string or null.`);
@@ -246,9 +351,30 @@ export function applyProviderUpdate(current: ProviderSettings, input: unknown, n
       keys.push(...edits.add.map((value, keyIndex) => text(value, `providers.${name}.apiKeyChanges.add.${keyIndex}`, 4000)));
     }
   }
+  if (keyLimitChanges !== undefined) {
+    const edits = object(keyLimitChanges, `providers.${name}.keyLimitChanges`);
+    for (const [rawIndex, value] of Object.entries(edits)) {
+      if (!/^(0|[1-9]\d*)$/.test(rawIndex)) throw new SettingsValidationError(`Invalid API key index for provider ${name}.`);
+      const index = numberInRange(Number(rawIndex), `API key index for provider ${name}`, 0, originalKeys.length - 1);
+      const key = originalKeys[index];
+      if (!key) continue;
+      const parsed = parseLimits(value, `providers.${name}.keyLimitChanges.${rawIndex}`);
+      if (parsed) keyLimits[key] = parsed;
+      else delete keyLimits[key];
+    }
+  }
   keys = [...new Set(keys)];
-  if (keys.length > 32) throw new SettingsValidationError(`Provider ${name} cannot have more than 32 API keys.`);
+  if (keys.length > maxProviderKeys()) throw new SettingsValidationError(`Provider ${name} cannot have more than ${maxProviderKeys()} API keys.`);
+  disabled = disabled.filter((entry) => keys.includes(entry.key));
+  keyLimits = Object.fromEntries(Object.entries(keyLimits).filter(([key]) => keys.includes(key)));
   const next = { ...current, ...safeChanges, apiKey: keys[0] || "", apiKeys: keys } as ProviderSettings;
+  if (disabled.length) next.disabledKeys = disabled;
+  else delete next.disabledKeys;
+  const providerLimits = limits === undefined ? current.limits : parseLimits(limits, `providers.${name}.limits`);
+  if (providerLimits) next.limits = providerLimits;
+  else delete next.limits;
+  if (Object.keys(keyLimits).length) next.keyLimits = keyLimits;
+  else delete next.keyLimits;
   if (safeChanges.upstreamApi === null) delete next.upstreamApi;
   return next;
 }
@@ -310,9 +436,18 @@ export class SettingsStore {
     const { proxyApiKey, ...server } = settings.server;
     const providers = Object.fromEntries(
       Object.entries(settings.providers).map(([name, provider]) => {
-        const { apiKey, apiKeys, ...safeProvider } = provider;
-        const pool = apiKeys?.length || (apiKey ? 1 : 0);
-        return [name, { ...safeProvider, hasApiKey: pool > 0, apiKeyCount: pool }];
+        const { apiKey, apiKeys, disabledKeys, ...safeProvider } = provider;
+        const keys = apiKeys?.length ? apiKeys : apiKey ? [apiKey] : [];
+        const disabledByKey = new Map((disabledKeys || []).map((entry) => [entry.key, entry]));
+        const keyStates = keys.map((key, index) => {
+          const disabled = disabledByKey.get(key);
+          const ownLimits = provider.keyLimits?.[key];
+          const base = disabled
+            ? { index, disabled: true, reason: disabled.reason, disabledAt: disabled.disabledAt, source: disabled.source }
+            : { index, disabled: false };
+          return ownLimits ? { ...base, limits: ownLimits } : base;
+        });
+        return [name, { ...safeProvider, hasApiKey: keys.length > 0, apiKeyCount: keys.length, keyStates }];
       })
     );
     return {
@@ -320,9 +455,52 @@ export class SettingsStore {
       server: { ...server, hasProxyApiKey: Boolean(proxyApiKey) },
       providers,
       models: settings.models,
+      proxies: settings.proxies || [],
       modelCatalogs: settings.modelCatalogs || {},
       modelAvailability: settings.modelAvailability || {}
     };
+  }
+
+  /** Wait for queued settings writes before a restart or shutdown. */
+  async flush(): Promise<void> {
+    await this.saveQueue.catch(() => undefined);
+  }
+
+  private queueKeyState(providerName: string, key: string, disable: boolean, reason: string): Promise<void> {
+    const operation = this.saveQueue.then(async () => {
+      const next = this.get();
+      const provider = next.providers[providerName];
+      if (!provider) return;
+      const keys = provider.apiKeys?.length ? provider.apiKeys : provider.apiKey ? [provider.apiKey] : [];
+      if (!keys.includes(key)) return;
+      const existing = (provider.disabledKeys || []).some((entry) => entry.key === key);
+      if (disable === existing) return;
+      if (disable) {
+        provider.disabledKeys = [
+          ...(provider.disabledKeys || []),
+          { key, reason: reason.slice(0, 300) || "Authentication failed.", disabledAt: new Date().toISOString(), source: "auto" }
+        ];
+      } else {
+        provider.disabledKeys = (provider.disabledKeys || []).filter((entry) => entry.key !== key);
+        if (!provider.disabledKeys.length) delete provider.disabledKeys;
+      }
+      const validated = validateSettings(next);
+      await writeSettings(validated, this.filePath);
+      this.settings = validated;
+      this.revision += 1;
+    });
+    this.saveQueue = operation.catch(() => undefined);
+    return operation;
+  }
+
+  /** Disable a rejected key at once and persist it with the reason. */
+  disableKey(providerName: string, key: string, reason: string): Promise<void> {
+    return this.queueKeyState(providerName, key, true, reason);
+  }
+
+  /** Re-enable a key only after a successful explicit test. */
+  enableKey(providerName: string, key: string): Promise<void> {
+    return this.queueKeyState(providerName, key, false, "");
   }
 
   async update(update: SettingsUpdate): Promise<PublicSettings> {
@@ -366,6 +544,7 @@ export class SettingsStore {
         }
       }
       if (update.models) next.models = structuredClone(update.models);
+      if (update.proxies !== undefined) next.proxies = structuredClone(update.proxies);
       const rawUpdate = update as SettingsUpdate & {
         modelCatalogs?: Settings["modelCatalogs"];
         modelAvailability?: Settings["modelAvailability"];

@@ -14,8 +14,38 @@ const viewMeta = {
   providers: ["CONNECTIONS", "Providers", "Connect your upstream AI services."],
   models: ["ROUTING", "Models", "One public name, multiple resilient routes."],
   errors: ["OBSERVABILITY", "Errors", "Recent upstream and server failures."],
+  proxies: ["NETWORK", "Proxies", "Proxy pool used to mint free provider keys."],
+  chats: ["ARCHIVE", "Chats", "Saved prompts and replies that passed through the proxy."],
   settings: ["CONFIGURATION", "Settings", "Control access and server behavior."]
 };
+
+const THEME_KEY = "relay_theme";
+const systemDark = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+function storedTheme() {
+  try {
+    const value = localStorage.getItem(THEME_KEY);
+    return value === "dark" || value === "light" ? value : null;
+  } catch { return null; }
+}
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  const button = $("#theme-toggle");
+  if (!button) return;
+  const next = theme === "dark" ? "light" : "dark";
+  button.textContent = next === "dark" ? "Dark mode" : "Light mode";
+  button.title = `Switch to ${next} mode`;
+  button.setAttribute("aria-label", `Switch to ${next} mode`);
+}
+
+applyTheme(storedTheme() || (systemDark?.matches ? "dark" : "light"));
+$("#theme-toggle")?.addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  try { localStorage.setItem(THEME_KEY, next); } catch { /* storage can be blocked */ }
+  applyTheme(next);
+});
+systemDark?.addEventListener?.("change", event => { if (!storedTheme()) applyTheme(event.matches ? "dark" : "light"); });
 
 let settings = null;
 let health = {};
@@ -137,6 +167,39 @@ function renderOverview() {
   }).join("");
 }
 
+function limitInputsHtml(attr, limits = {}, label = "") {
+  return `<div class="limit-fields">${["rpm", "rpd", "tpd"].map(kind => `<label class="field"><span>${label}${kind.toUpperCase()}</span><input type="number" min="1" step="1" ${attr}="${kind}" value="${limits[kind] ?? ""}" placeholder="inherit"></label>`).join("")}</div>`;
+}
+
+function readLimits(container, attr) {
+  const limits = {};
+  for (const kind of ["rpm", "rpd", "tpd"]) {
+    const raw = $(`[${attr}="${kind}"]`, container).value.trim();
+    if (!raw) continue;
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 1) throw new Error(`${kind.toUpperCase()} must be a positive whole number.`);
+    limits[kind] = value;
+  }
+  return Object.keys(limits).length ? limits : null;
+}
+
+function usageText(usage) {
+  return `${usage?.rpm || 0}/min · ${usage?.rpd || 0}/day · ${usage?.tpd || 0} tokens/day`;
+}
+
+function savedKeyRowHtml(index, state = { disabled: false }) {
+  const disabled = Boolean(state.disabled);
+  const when = state.disabledAt ? new Date(state.disabledAt).toLocaleString() : "";
+  const source = state.source === "auto" ? "automatic" : "manual";
+  return `<div class="saved-key-row ${disabled ? "disabled" : ""}" data-key-index="${index}">
+    <div class="saved-key-top"><label class="field"><span>Key ${index + 1} · saved</span><input type="password" data-replace-key autocomplete="new-password" placeholder="Replace saved key (optional)"></label><label class="key-toggle"><input type="checkbox" data-key-enabled ${disabled ? "" : "checked"}> Enabled</label></div>
+    ${disabled ? `<p class="key-disabled-note">Disabled ${escapeHtml(when)} · ${escapeHtml(source)} · ${escapeHtml(state.reason || "No reason saved.")}</p>` : ""}
+    ${limitInputsHtml("data-key-limit", state.limits || {})}
+    <p class="key-usage">Used now: ${escapeHtml(usageText(state.usage))}</p>
+    <label class="key-remove"><input type="checkbox" data-remove-key> Remove</label>
+  </div>`;
+}
+
 function renderProviders() {
   $("#providers-list").innerHTML = Object.entries(settings.providers).map(([name, provider]) => {
     const label = providerLabel(name);
@@ -151,10 +214,11 @@ function renderProviders() {
       <label class="toggle-row"><span>Accept Chat Completions · translate to Responses</span><input type="checkbox" data-field="chatViaResponses" ${provider.chatViaResponses ? "checked" : ""} ${provider.upstreamApi === "responses" ? "" : "disabled"}></label>
       ${provider.fixedModel ? `<div class="locked-model"><span>EXCLUSIVELY LOCKED MODEL</span><code>${escapeHtml(provider.fixedModel)}</code></div>` : ""}
       ${name === "cloudflare" ? `<label class="field"><span>Cloudflare account ID</span><input data-field="accountId" value="${escapeHtml(provider.accountId || "")}" autocomplete="off" placeholder="Your Cloudflare account ID"><small>The OpenAI-compatible Workers AI URL is generated automatically.</small></label>` : `<label class="field"><span>Endpoint URL or base URL</span><input data-field="baseUrl" value="${escapeHtml(provider.baseUrl)}" autocomplete="url" spellcheck="false"></label>`}
-      <div class="key-pool"><span class="key-pool-title">API key pool · ${provider.apiKeyCount || 0} saved</span><p class="fine-print">One key is assigned per response and released when it finishes. Concurrent responses rotate across keys; if every key is busy, the least-busy key is still assigned without waiting. Blank fields preserve saved keys.</p>
-      <div class="saved-key-list">${Array.from({ length: provider.apiKeyCount || 0 }, (_, index) => `<div class="saved-key-row" data-key-index="${index}"><label class="field"><span>Key ${index + 1} · saved</span><input type="password" data-replace-key autocomplete="new-password" placeholder="Replace saved key (optional)"></label><label class="key-remove"><input type="checkbox" data-remove-key> Remove</label></div>`).join("")}</div>
-      <label class="field"><span>Add API keys · one per line</span><textarea data-add-keys rows="3" autocomplete="off" spellcheck="false" placeholder="Paste new keys here"></textarea><small>New keys are not shown again after saving. Up to 32 keys per provider.</small></label></div>
+      <details class="key-pool"><summary class="key-pool-summary">API key pool <span class="key-pool-count">${provider.apiKeyCount || 0} saved</span></summary><p class="fine-print">One key is assigned per response and released when it finishes. Concurrent responses rotate across keys; if every key is busy, the least-busy key is still assigned without waiting. Blank fields preserve saved keys.</p>
+      <div class="saved-key-list">${Array.from({ length: provider.apiKeyCount || 0 }, (_, index) => savedKeyRowHtml(index, (provider.keyStates || [])[index])).join("")}</div>
+      <label class="field"><span>Add API keys · one per line</span><textarea data-add-keys rows="3" autocomplete="off" spellcheck="false" placeholder="Paste new keys here"></textarea><small>New keys are not shown again after saving. Up to 1000 keys per provider.</small></label></details>
       <label class="field"><span>Authentication</span><select data-field="authHeader"><option value="Bearer" ${provider.authHeader === "Bearer" ? "selected" : ""}>Bearer token</option><option value="None" ${provider.authHeader === "None" ? "selected" : ""}>No authentication</option></select></label>
+      <div class="limit-panel"><div class="limit-title"><strong>Default limits</strong><span>Provider usage: ${escapeHtml(usageText(settings.usage?.providers?.[name]))}</span></div>${limitInputsHtml("data-provider-limit", provider.limits || {})}<small>Keys without their own limit use the model route limit, then these provider defaults.</small></div>
       <div class="provider-warning" data-provider-warning="${escapeHtml(name)}" hidden></div>
       <div class="provider-footer"><button class="button secondary small" data-test-provider="${escapeHtml(name)}">Test connection</button><span class="connection-result" data-provider-result="${id}">${name === "cloudflare" ? "Tests Cloudflare model search; no generation credits used." : "Tests GET /models; no generation credits used."}</span></div>
       <div class="provider-delete"><button class="button danger small" data-delete-provider="${escapeHtml(name)}">Remove provider</button><small>Also removes its routes and catalog when saved.</small></div>
@@ -183,6 +247,7 @@ function renderServerSettings() {
   $("#server-host").value = settings.server.host;
   $("#server-port").value = settings.server.port;
   $("#server-timeout").value = settings.server.timeoutMs;
+  $("#server-reasoning").value = settings.server.reasoningEffort || "";
   $("#new-proxy-key").value = "";
   $("#proxy-key-status").textContent = settings.server.hasProxyApiKey ? "A proxy key is currently configured." : "No key is configured; this is only safe on localhost.";
 }
@@ -193,11 +258,15 @@ function syncModelDraft() {
     const name = $(".model-public", card).value.trim();
     if (!name) throw new Error("Name your existing public model before adding another.");
     if (Object.hasOwn(models, name)) throw new Error(`Duplicate public model name: ${name}`);
-    models[name] = $$(".route-row", card).map(row => ({
-      provider: $(".route-provider", row).value,
-      model: $(".route-model", row).value.trim(),
-      enabled: $(".route-enabled-input", row).checked
-    }));
+    models[name] = $$(".route-row", card).map(row => {
+      const limits = readLimits(row, "data-route-limit");
+      return {
+        provider: $(".route-provider", row).value,
+        model: $(".route-model", row).value.trim(),
+        enabled: $(".route-enabled-input", row).checked,
+        ...(limits ? { limits } : {})
+      };
+    });
   }
   settings.models = models;
 }
@@ -262,6 +331,7 @@ function routeHtml(route = {}) {
     <label class="field route-model-field"><span>Upstream model</span><input class="route-model" value="${escapeHtml(model)}" list="models-${safeId(providerName)}" spellcheck="false" ${provider.fixedModel ? "readonly" : ""}></label>
     <label class="route-enabled"><input type="checkbox" class="route-enabled-input" ${route.enabled !== false ? "checked" : ""}> Enabled</label>
     <div class="route-actions"><button class="mini-button" data-route-action="up" title="Move route up">↑</button><button class="mini-button" data-route-action="down" title="Move route down">↓</button><button class="mini-button delete" data-route-action="delete" title="Delete route">×</button></div>
+    <div class="route-limits">${limitInputsHtml("data-route-limit", route.limits || {}, "Route ")}</div>
   </div>`;
 }
 
@@ -275,7 +345,7 @@ function updateRoutePriorities(card) {
 
 function modelCardHtml(publicModel, routes, index) {
   return `<article class="model-card">
-    <header class="model-card-header"><span class="model-index">${String(index + 1).padStart(2, "0")}</span><div class="model-heading"><h3 class="model-title">${escapeHtml(publicModel)}</h3><span class="model-route-count"></span></div><button class="button danger small" data-delete-model>Delete</button></header>
+    <header class="model-card-header"><span class="model-index">${String(index + 1).padStart(2, "0")}</span><div class="model-heading"><h3 class="model-title">${escapeHtml(publicModel)}</h3><span class="model-route-count"></span><span class="model-usage">Used now: ${escapeHtml(usageText(settings.usage?.models?.[publicModel]))}</span></div><button class="button danger small" data-delete-model>Delete</button></header>
     <div class="model-card-body"><label class="field public-model-field"><span>Public model ID · rename for users</span><input class="model-public" value="${escapeHtml(publicModel)}" spellcheck="false" placeholder="e.g. my-fast-model"><small>Clients send this name in their OpenAI-compatible request.</small></label>
       <div class="routes-label"><strong>Provider fallback chain</strong><span>Use arrows to change priority</span></div>
       <div class="routes-list">${routes.map(route => routeHtml(route)).join("")}</div>
@@ -310,14 +380,25 @@ function readProviderCard(name) {
   const baseUrl = $("[data-field='baseUrl']", card);
   if (accountId) result.accountId = accountId.value.trim();
   if (baseUrl) Object.assign(result, normalizeEndpoint(baseUrl.value, result.upstreamApi));
+  result.limits = readLimits(card, "data-provider-limit");
   const changes = { add: [], replace: {}, remove: [] };
+  const keyStatusChanges = {};
+  const keyLimitChanges = {};
   for (const row of $$("[data-key-index]", card)) {
     const index = Number(row.dataset.keyIndex);
     if ($("[data-remove-key]", row).checked) changes.remove.push(index);
     else if ($("[data-replace-key]", row).value.trim()) changes.replace[index] = $("[data-replace-key]", row).value.trim();
+    const enabled = $("[data-key-enabled]", row).checked;
+    const savedDisabled = Boolean((current.keyStates || [])[index]?.disabled);
+    if (enabled === savedDisabled) keyStatusChanges[index] = !enabled;
+    const savedLimits = (current.keyStates || [])[index]?.limits || null;
+    const nextLimits = readLimits(row, "data-key-limit");
+    if (JSON.stringify(savedLimits) !== JSON.stringify(nextLimits)) keyLimitChanges[index] = nextLimits;
   }
   changes.add = $("[data-add-keys]", card).value.split(/\r?\n/).map(key => key.trim()).filter(Boolean);
   if (changes.add.length || changes.remove.length || Object.keys(changes.replace).length) result.apiKeyChanges = changes;
+  if (Object.keys(keyStatusChanges).length) result.keyStatusChanges = keyStatusChanges;
+  if (Object.keys(keyLimitChanges).length) result.keyLimitChanges = keyLimitChanges;
   return result;
 }
 
@@ -328,7 +409,8 @@ function collectSettings() {
     server: {
       host: $("#server-host").value.trim(),
       port: Number($("#server-port").value),
-      timeoutMs: Number($("#server-timeout").value)
+      timeoutMs: Number($("#server-timeout").value),
+      reasoningEffort: $("#server-reasoning").value || null
     },
     providers: {},
     modelCatalogs: discoveredModels,
@@ -342,11 +424,15 @@ function collectSettings() {
     const publicName = $(".model-public", card).value.trim();
     if (!publicName) throw new Error("Every model needs a public name.");
     if (update.models[publicName]) throw new Error(`Duplicate public model name: ${publicName}`);
-    const routes = $$(".route-row", card).map(row => ({
-      provider: $(".route-provider", row).value,
-      model: $(".route-model", row).value.trim(),
-      enabled: $(".route-enabled-input", row).checked
-    }));
+    const routes = $$(".route-row", card).map(row => {
+      const limits = readLimits(row, "data-route-limit");
+      return {
+        provider: $(".route-provider", row).value,
+        model: $(".route-model", row).value.trim(),
+        enabled: $(".route-enabled-input", row).checked,
+        ...(limits ? { limits } : {})
+      };
+    });
     if (!routes.length) throw new Error(`${publicName} needs at least one provider route.`);
     update.models[publicName] = routes;
   }
@@ -423,6 +509,112 @@ async function loadErrors() {
   }
 }
 
+function chatContentText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map(part => (typeof part === "string" ? part : part?.text ?? JSON.stringify(part))).join("");
+  return content == null ? "" : JSON.stringify(content, null, 2);
+}
+
+const CHAT_PAGE_SIZE = 25;
+let chatsOffset = 0;
+let chatsTotal = 0;
+
+function chatBodyHtml(conversation) {
+  const messages = Array.isArray(conversation.messages) ? conversation.messages : [];
+  const rows = messages.map(message => {
+    const role = message && typeof message === "object" ? message.role || "?" : "?";
+    const text = message && typeof message === "object" ? chatContentText(message.content) : chatContentText(message);
+    return `<div class="chat-msg"><span class="chat-role">${escapeHtml(role)}</span><pre>${escapeHtml(text)}</pre></div>`;
+  }).join("");
+  const reply = conversation.response || {};
+  const out = [
+    reply.reasoning ? `<div class="chat-msg"><span class="chat-role">reasoning</span><pre>${escapeHtml(reply.reasoning)}</pre></div>` : "",
+    reply.content ? `<div class="chat-msg"><span class="chat-role">assistant</span><pre>${escapeHtml(reply.content)}</pre></div>` : "",
+    reply.toolCalls ? `<div class="chat-msg"><span class="chat-role">tool calls</span><pre>(tool calls in reply)</pre></div>` : ""
+  ].join("");
+  return `${rows}${out || '<div class="empty-state">No reply captured.</div>'}`;
+}
+
+function chatSummaryHtml(conversation) {
+  const when = new Date(conversation.at).toLocaleString();
+  const preview = conversation.preview ? ` · ${escapeHtml(conversation.preview)}` : "";
+  return `<details class="chat-item" data-chat-id="${escapeHtml(conversation.id)}"><summary><strong>${escapeHtml(conversation.model)}</strong> · ${escapeHtml(conversation.provider)} · ${escapeHtml(when)} · ${conversation.stream ? "stream" : "sync"} · HTTP ${escapeHtml(conversation.status)} · ${escapeHtml(conversation.durationMs)}ms · ${escapeHtml(conversation.messageCount || 0)} msg${preview}</summary><div class="chat-body" data-chat-body>Loading…</div></details>`;
+}
+
+async function loadChatBody(details) {
+  if (details.dataset.loaded === "true") return;
+  const id = details.dataset.chatId;
+  const body = $("[data-chat-body]", details);
+  if (!id || !body) return;
+  details.dataset.loaded = "true";
+  try {
+    const conversation = await api(`/admin/conversations/${encodeURIComponent(id)}`);
+    body.innerHTML = chatBodyHtml(conversation);
+  } catch (error) {
+    details.dataset.loaded = "";
+    body.innerHTML = `<div class="empty-state">Could not load chat: ${escapeHtml(error.message)}</div>`;
+  }
+}
+
+function updateLoadMoreChats() {
+  const button = $("#load-more-chats");
+  if (button) button.hidden = chatsOffset >= chatsTotal;
+}
+
+async function loadChats() {
+  const list = $("#chats-list");
+  const summary = $("#chats-summary");
+  chatsOffset = 0;
+  chatsTotal = 0;
+  list.innerHTML = `<div class="empty-state">Loading conversations…</div>`;
+  try {
+    const data = await api(`/admin/conversations?limit=${CHAT_PAGE_SIZE}&offset=0`);
+    chatsOffset = data.count;
+    chatsTotal = data.total;
+    if (summary) summary.textContent = `${data.total} saved conversation${data.total === 1 ? "" : "s"} · ${data.file}`;
+    list.innerHTML = data.conversations.length ? data.conversations.map(chatSummaryHtml).join("") : `<div class="empty-state">No conversations saved yet.</div>`;
+  } catch (error) {
+    list.innerHTML = `<div class="empty-state">Could not load conversations: ${escapeHtml(error.message)}</div>`;
+  } finally {
+    updateLoadMoreChats();
+  }
+}
+
+async function loadMoreChats() {
+  const list = $("#chats-list");
+  const button = $("#load-more-chats");
+  if (button) button.disabled = true;
+  try {
+    const data = await api(`/admin/conversations?limit=${CHAT_PAGE_SIZE}&offset=${chatsOffset}`);
+    chatsOffset += data.count;
+    chatsTotal = data.total;
+    if (data.conversations.length) list.insertAdjacentHTML("beforeend", data.conversations.map(chatSummaryHtml).join(""));
+    updateLoadMoreChats();
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+$("#chats-list").addEventListener("toggle", event => {
+  const details = event.target;
+  if (details instanceof HTMLDetailsElement && details.open && details.classList.contains("chat-item")) void loadChatBody(details);
+}, true);
+$("#load-more-chats")?.addEventListener("click", loadMoreChats);
+
+$("#refresh-chats")?.addEventListener("click", loadChats);
+$("#clear-chats")?.addEventListener("click", async () => {
+  if (!confirm("Clear all saved conversations? This cannot be undone.")) return;
+  try {
+    await api("/admin/conversations", { method: "DELETE" });
+    toast("Saved conversations cleared.");
+    await loadChats();
+  } catch (error) {
+    toast(error.message, "error");
+  }
+});
+
 $("#refresh-errors").addEventListener("click", loadErrors);
 $("#clear-errors").addEventListener("click", async () => {
   if (!confirm("Clear errors.log? This cannot be undone.")) return;
@@ -438,6 +630,8 @@ $("#clear-errors").addEventListener("click", async () => {
 function showView(name) {
   if (!viewMeta[name]) name = "overview";
   if (name === "errors") void loadErrors();
+  if (name === "proxies") void loadProxies();
+  if (name === "chats") void loadChats();
   $$(".view").forEach(view => { view.hidden = view.id !== `view-${name}`; });
   $$(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.viewTarget === name));
   const [eyebrow, title, description] = viewMeta[name];
@@ -497,6 +691,36 @@ $("#generate-proxy-key").addEventListener("click", () => {
   $("#new-proxy-key").type = "text";
   setDirty();
   toast("Copy your new key now, then save. This one key works for every enabled model.");
+});
+$("#restart-server")?.addEventListener("click", async () => {
+  if (!confirm("Restart the proxy? In-flight requests finish first, then this page reconnects.")) return;
+  const button = $("#restart-server");
+  button.disabled = true;
+  button.textContent = "Restarting…";
+  $("#dirty-indicator").textContent = "Restarting server…";
+  try {
+    await api("/admin/restart", { method: "POST" });
+  } catch (error) {
+    toast(`Restart request failed: ${error.message}`, "error");
+    button.disabled = false;
+    button.textContent = "Restart";
+    return;
+  }
+  toast("Restarting. Waiting for the server to answer…");
+  for (let attempt = 0; attempt < 90; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    try {
+      const response = await fetch("/health", { cache: "no-store" });
+      if (response.ok) {
+        location.reload();
+        return;
+      }
+    } catch { /* the server is expected to be down for a moment */ }
+  }
+  toast("The server did not answer after the restart. Check the server logs.", "error");
+  button.disabled = false;
+  button.textContent = "Restart";
+  $("#dirty-indicator").textContent = "Restart did not complete";
 });
 $("#save-settings").addEventListener("click", saveChanges);
 $("#add-model").addEventListener("click", () => {
@@ -747,6 +971,95 @@ setInterval(async () => {
     // Keep the current status when a background refresh fails.
   }
 }, 15_000);
+
+let proxyInfo = null;
+
+async function loadProxies() {
+  try {
+    proxyInfo = await api("/admin/proxies");
+    renderProxies();
+  } catch (error) {
+    toast(error.message, "error");
+  }
+}
+
+function renderProxies() {
+  const list = $("#proxy-list");
+  if (!list || !proxyInfo) return;
+  const { proxies, state, keys } = proxyInfo;
+  const summary = $("#proxy-summary");
+  if (summary) summary.textContent = `${proxies.length} proxies · ${keys.total} keys (${keys.healthy} healthy, target ${keys.target})`;
+  const now = Date.now();
+  list.innerHTML = proxies.length ? proxies.map(proxy => {
+    const entry = (state.proxies || {})[proxy] || {};
+    const cappedMs = (entry.cappedUntil || 0) - now;
+    const capped = cappedMs > 0;
+    const dot = capped ? "warning" : entry.alive === true ? "online" : entry.alive === false ? "offline" : "unknown";
+    const label = capped ? `capped ${Math.ceil(cappedMs / 60000)}m` : entry.alive === true ? `${entry.latencyMs ?? "?"} ms` : entry.alive === false ? "dead" : "unchecked";
+    const meta = [entry.mintedToday ? `${entry.mintedToday}/10 today` : "", entry.checkedAt ? `checked ${new Date(entry.checkedAt).toLocaleTimeString()}` : ""].filter(Boolean).join(" · ");
+    return `<article class="error-entry">
+      <span class="error-status ${capped ? "warning" : ""}"><span class="status-dot ${dot}"></span> ${escapeHtml(label)}</span>
+      <div class="error-main"><div class="error-meta"><strong>${escapeHtml(proxy)}</strong>${meta ? ` · ${escapeHtml(meta)}` : ""}</div>${entry.lastError ? `<p>${escapeHtml(entry.lastError)}</p>` : ""}</div>
+      <button class="button ghost small" data-proxy-remove="${escapeHtml(proxy)}" type="button">Remove</button>
+    </article>`;
+  }).join("") : `<div class="empty-state">No proxies yet. Add some above or import from the public lists.</div>`;
+}
+
+async function proxyAction(path, body, okMessage) {
+  try {
+    const result = await api(path, { method: "POST", ...(body ? { body: JSON.stringify(body) } : {}) });
+    if (okMessage) toast(typeof okMessage === "function" ? okMessage(result) : okMessage);
+    await loadProxies();
+    if (result?.proxies) { settings.proxies = result.proxies; }
+    return result;
+  } catch (error) {
+    toast(error.message, "error");
+  }
+}
+
+document.addEventListener("click", async event => {
+  if (!settings) return;
+  if (event.target.closest("#proxy-add")) {
+    const lines = $("#proxy-input").value.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    if (!lines.length) return toast("Enter at least one proxy address.", "error");
+    const result = await proxyAction("/admin/proxies", { add: lines }, r => `${r.proxies.length} proxies in the list.`);
+    if (result) $("#proxy-input").value = "";
+    return;
+  }
+  const removeButton = event.target.closest("[data-proxy-remove]");
+  if (removeButton) {
+    await proxyAction("/admin/proxies", { remove: [removeButton.dataset.proxyRemove] }, "Proxy removed.");
+    return;
+  }
+  if (event.target.closest("#proxy-clear")) {
+    if (!confirm("Remove every proxy from the list?")) return;
+    await proxyAction("/admin/proxies", { clear: true }, "Proxy list cleared.");
+    return;
+  }
+  if (event.target.closest("#proxy-check")) {
+    toast("Checking proxies…");
+    await proxyAction("/admin/proxies/check", null, result => {
+      const alive = Object.values(result.state.proxies || {}).filter(entry => entry.alive).length;
+      return `${alive} of ${result.proxies.length} proxies alive.`;
+    });
+    return;
+  }
+  if (event.target.closest("#proxy-import")) {
+    toast("Importing proxy lists…");
+    await proxyAction("/admin/proxies/import", { source: "both" }, result => `Imported ${result.added} new proxies (${result.total} total).`);
+    return;
+  }
+  if (event.target.closest("#proxy-import-socks")) {
+    toast("Scraping SOCKS proxy lists…");
+    await proxyAction("/admin/proxies/import", { source: "socks" }, result => `Imported ${result.added} new SOCKS proxies (${result.total} total).`);
+    return;
+  }
+  if (event.target.closest("#proxy-mint")) {
+    toast("Minting keys through idle proxies…");
+    await proxyAction("/admin/proxies/mint", { perProxy: 10, limit: 10 }, result => `Minted ${result.minted.length} keys · ${result.capped.length} capped · ${result.errors.length} errors.`);
+    return;
+  }
+});
 
 if (sessionStorage.getItem("relay_proxy_key")) loadSettings();
 else showLogin();

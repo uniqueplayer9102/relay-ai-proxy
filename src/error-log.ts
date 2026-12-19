@@ -35,6 +35,11 @@ export class ErrorLog {
     return this.queue.then(() => undefined, () => undefined);
   }
 
+  /** Wait for queued log writes before a restart or shutdown. */
+  async flush(): Promise<void> {
+    await this.queue.catch(() => undefined);
+  }
+
   async read(limit = 200): Promise<StoredErrorEntry[]> {
     await this.queue.catch(() => undefined);
     try {

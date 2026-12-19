@@ -15,6 +15,27 @@ export interface KeyLease extends KeyEntry {
 export class KeyLeaseManager {
   private readonly inUse = new Map<string, Map<string, number>>();
   private readonly rotation = new Map<string, number>();
+  private readonly cooled = new Map<string, Map<string, number>>();
+
+  /** Park a key until now + ms (e.g. allowance exhausted upstream). */
+  cooldown(provider: string, key: string, ms: number): void {
+    if (!(ms > 0)) return;
+    let entries = this.cooled.get(provider);
+    if (!entries) {
+      entries = new Map();
+      this.cooled.set(provider, entries);
+    }
+    const until = Date.now() + ms;
+    if ((entries.get(key) ?? 0) < until) entries.set(key, until);
+  }
+
+  /** How many of the given keys are currently parked in cooldown. */
+  cooledCount(provider: string, entries: KeyEntry[]): number {
+    const map = this.cooled.get(provider);
+    if (!map?.size) return 0;
+    const now = Date.now();
+    return entries.filter((entry) => (map.get(entry.key) ?? 0) > now).length;
+  }
 
   private counts(provider: string): Map<string, number> {
     let value = this.inUse.get(provider);
@@ -29,8 +50,17 @@ export class KeyLeaseManager {
     if (!entries.length) return Promise.reject(new Error("No provider API keys are available."));
     if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("Request aborted."));
     const counts = this.counts(provider);
-    const minimum = Math.min(...entries.map((entry) => counts.get(entry.key) ?? 0));
-    const leastBusy = entries.filter((entry) => (counts.get(entry.key) ?? 0) === minimum);
+    const now = Date.now();
+    const cooledMap = this.cooled.get(provider);
+    const uncooled = entries.filter((entry) => (cooledMap?.get(entry.key) ?? 0) <= now);
+    let pool = uncooled;
+    if (!pool.length) {
+      // Every key is parked: use the one(s) whose cooldown expires soonest.
+      const soonest = Math.min(...entries.map((entry) => cooledMap?.get(entry.key) ?? 0));
+      pool = entries.filter((entry) => (cooledMap?.get(entry.key) ?? 0) === soonest);
+    }
+    const minimum = Math.min(...pool.map((entry) => counts.get(entry.key) ?? 0));
+    const leastBusy = pool.filter((entry) => (counts.get(entry.key) ?? 0) === minimum);
     const cursor = this.rotation.get(provider) ?? 0;
     const chosen = leastBusy[cursor % leastBusy.length];
     this.rotation.set(provider, cursor + 1);

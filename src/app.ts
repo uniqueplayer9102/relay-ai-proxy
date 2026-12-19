@@ -5,13 +5,20 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { ErrorLog } from "./error-log.js";
+import { PluginRegistry } from "./plugins.js";
 import { maskSecrets, providerBaseUrl, providerHeaders, providerKeyPool, routeListed, upstreamErrorMessage } from "./providers.js";
 import { openAiError, ProxyService, type FetchImplementation, type ProxyEndpoint } from "./proxy.js";
+import { KeyLeaseManager } from "./key-pool.js";
+import { KeyUsageTracker } from "./key-usage.js";
+import { getStats, resetStats } from "./stats.js";
+import { clearConversations, conversationsFilePath, getConversation, listConversations } from "./conversations.js";
 import { applyProviderUpdate, SettingsStore, SettingsValidationError, validateSettings } from "./settings.js";
+import { checkProxies, healthyKeyCount, importProxyLists, importSocksLists, loadPoolState, mintFromProxies, refreshKeyStatus, savePoolState } from "./proxy-pool.js";
 import type {
   ProviderHealth,
   PublicSettings,
-  SettingsUpdate
+  SettingsUpdate,
+  UsageSnapshot
 } from "./types.js";
 
 const assetsDirectory = dirname(fileURLToPath(import.meta.url));
@@ -27,6 +34,11 @@ export interface AppOptions {
   fetchImpl?: FetchImplementation;
   tls?: SecureContextOptions;
   errorLog?: ErrorLog;
+  plugins?: PluginRegistry;
+  /** Shared usage tracker, mainly for tests. */
+  keyUsage?: KeyUsageTracker;
+  /** Called after POST /admin/restart has sent its reply. */
+  onRestart?: () => Promise<void> | void;
 }
 
 function tokenMatches(supplied: string | undefined, expected: string): boolean {
@@ -44,9 +56,45 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
   const app: FastifyInstance = options.tls
     ? Fastify({ logger: options.logger ?? true, bodyLimit: 10 * 1024 * 1024, https: options.tls }) as unknown as FastifyInstance
     : Fastify({ logger: options.logger ?? true, bodyLimit: 10 * 1024 * 1024 });
+  // Streaming responses should leave the socket immediately, not wait on Nagle.
+  app.addHook("onRequest", async (request) => {
+    try {
+      const socket = request.raw.socket;
+      if (socket && typeof socket.setNoDelay === "function") socket.setNoDelay(true);
+    } catch {
+      // Test sockets and unusual transports may not expose a real TCP socket.
+    }
+  });
   const fetchImpl = options.fetchImpl || fetch;
   const errorLog = options.errorLog ?? new ErrorLog();
+  const plugins = options.plugins ?? new PluginRegistry();
   const health = new Map<string, ProviderHealth>();
+  const leases = new KeyLeaseManager();
+  const usage = options.keyUsage ?? new KeyUsageTracker();
+  await usage.load();
+  const publicWithUsage = (settingsPublic: PublicSettings): PublicSettings => {
+    const settings = store.get();
+    const providers: UsageSnapshot["providers"] = {};
+    for (const [name, provider] of Object.entries(settings.providers)) {
+      const keys = providerKeyPool(provider);
+      const states = (settingsPublic.providers[name]?.keyStates || []).map((state, index) => {
+        const key = keys[index] ?? "";
+        return { ...state, usage: usage.keyUsage(name, key) };
+      });
+      providers[name] = states.reduce(
+        (total, state) => ({
+          rpm: total.rpm + (state.usage?.rpm || 0),
+          rpd: total.rpd + (state.usage?.rpd || 0),
+          tpd: total.tpd + (state.usage?.tpd || 0)
+        }),
+        { rpm: 0, rpd: 0, tpd: 0 }
+      );
+      if (settingsPublic.providers[name]) settingsPublic.providers[name] = { ...settingsPublic.providers[name], keyStates: states };
+    }
+    const models: UsageSnapshot["models"] = {};
+    for (const model of Object.keys(settings.models)) models[model] = usage.modelUsage(model);
+    return { ...settingsPublic, usage: { providers, models } };
+  };
   const proxy = new ProxyService(store, fetchImpl, {
     onAttemptFailure: (provider, status, message, details) => {
       void errorLog.append({ status, provider, message, ...details });
@@ -70,7 +118,7 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
         checkedAt: new Date().toISOString()
       });
     }
-  });
+  }, plugins, leases, usage);
 
   app.addHook("onSend", async (_request, reply) => {
     reply.header("x-content-type-options", "nosniff");
@@ -154,13 +202,19 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
 
   app.get("/admin/settings", async (request, reply): Promise<PublicSettings | FastifyReply> => {
     if (!authorize(request, reply)) return reply;
-    return store.getPublic();
+    return publicWithUsage(store.getPublic());
   });
 
   app.put("/admin/settings", async (request, reply) => {
     if (!authorize(request, reply)) return reply;
     if (!record(request.body)) throw new SettingsValidationError("A JSON settings object is required.");
-    return store.update(request.body as SettingsUpdate);
+    return publicWithUsage(await store.update(request.body as SettingsUpdate));
+  });
+
+  app.get("/admin/usage", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    const publicSettings = publicWithUsage(store.getPublic());
+    return publicSettings.usage;
   });
 
   app.get("/admin/status", async (request, reply) => {
@@ -168,6 +222,70 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     return Object.fromEntries(
       Object.keys(store.get().providers).map((name) => [name, health.get(name) || { state: "unknown" }])
     );
+  });
+
+  app.get("/admin/stats", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    const settings = store.get();
+    const cooledKeys: Record<string, number> = {};
+    for (const [name, provider] of Object.entries(settings.providers)) {
+      const keys = provider.apiKeys?.length ? provider.apiKeys : provider.apiKey ? [provider.apiKey] : [];
+      cooledKeys[name] = leases.cooledCount(name, keys.map((key, index) => ({ key, index })));
+    }
+    return { ...getStats(), cooledKeys };
+  });
+
+  app.post("/admin/stats/reset", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    resetStats();
+    return { ok: true };
+  });
+
+  app.post("/admin/restart", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    if (!options.onRestart) {
+      return reply.code(503).send({ error: { message: "Restart is not available in this process." } });
+    }
+    const restart = options.onRestart;
+    reply.raw.once("finish", () => {
+      setImmediate(() => {
+        void Promise.resolve(restart()).catch((error) => {
+          app.log.error({ message: error instanceof Error ? error.message : String(error) }, "Restart failed");
+        });
+      });
+    });
+    return reply.code(202).send({ ok: true, restarting: true });
+  });
+
+  app.get<{ Querystring: { limit?: string; offset?: string } }>("/admin/conversations", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    const requestedLimit = Number(request.query.limit ?? 50);
+    const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(Math.floor(requestedLimit), 1), 200) : 50;
+    const requestedOffset = Number(request.query.offset ?? 0);
+    const offset = Number.isFinite(requestedOffset) ? Math.max(0, Math.floor(requestedOffset)) : 0;
+    const { total, conversations } = await listConversations(limit, offset);
+    return {
+      file: conversationsFilePath(),
+      total,
+      count: conversations.length,
+      limit,
+      offset,
+      hasMore: offset + conversations.length < total,
+      conversations
+    };
+  });
+
+  app.get<{ Params: { id: string } }>("/admin/conversations/:id", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    const conversation = await getConversation(request.params.id);
+    if (!conversation) return reply.code(404).send({ error: { message: "Conversation not found." } });
+    return conversation;
+  });
+
+  app.delete("/admin/conversations", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    await clearConversations();
+    return { ok: true };
   });
 
   app.get<{ Querystring: { limit?: string } }>("/admin/errors", async (request, reply) => {
@@ -181,6 +299,138 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     await errorLog.clear();
     return { ok: true };
   });
+
+  // ---- proxy pool + key minting (Hanzo free accounts) --------------------------------
+  const MINT_PROVIDER = "hanzo";
+  const mintTarget = Number(process.env.AI_PROXY_MINT_TARGET) || 12;
+  const mintKeys = (settings: ReturnType<SettingsStore["get"]>): string[] => {
+    const provider = settings.providers[MINT_PROVIDER];
+    if (!provider) return [];
+    // Disabled keys are not usable and must not count as healthy stock.
+    const disabled = new Set((provider.disabledKeys || []).map((entry) => entry.key));
+    return (provider.apiKeys?.length ? provider.apiKeys : provider.apiKey ? [provider.apiKey] : [])
+      .filter((key) => !disabled.has(key));
+  };
+  const proxyClean = (raw: unknown): string[] => {
+    if (!Array.isArray(raw)) throw new SettingsValidationError("add must be an array of proxy addresses.");
+    return raw.map((value, index) => {
+      if (typeof value !== "string" || !value.trim() || value.length > 300 || /\s/.test(value.trim())) {
+        throw new SettingsValidationError(`add[${index}] must be a proxy address without spaces.`);
+      }
+      return value.trim();
+    });
+  };
+
+  app.get("/admin/proxies", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    const settings = store.get();
+    const state = await loadPoolState();
+    const keys = mintKeys(settings);
+    return {
+      proxies: settings.proxies || [],
+      state,
+      keys: { total: keys.length, healthy: healthyKeyCount(keys, state), target: mintTarget }
+    };
+  });
+
+  app.post("/admin/proxies", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    if (!record(request.body)) throw new SettingsValidationError("A JSON proxy request is required.");
+    const body = request.body;
+    let next = [...(store.get().proxies || [])];
+    if (body.clear === true) next = [];
+    if (body.add !== undefined) {
+      for (const proxy of proxyClean(body.add)) if (!next.includes(proxy)) next.push(proxy);
+    }
+    if (body.remove !== undefined) {
+      const drop = new Set(proxyClean(body.remove));
+      next = next.filter((proxy) => !drop.has(proxy));
+    }
+    await store.update({ proxies: next });
+    return { proxies: next };
+  });
+
+  app.post("/admin/proxies/check", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    const state = await loadPoolState();
+    const proxies = store.get().proxies || [];
+    await checkProxies(proxies, state);
+    await savePoolState(state);
+    return { proxies, state };
+  });
+
+  app.post("/admin/proxies/import", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    const source = record(request.body) && typeof request.body.source === "string" ? request.body.source : "both";
+    if (source !== "proxyscrape" && source !== "geonode" && source !== "both" && source !== "socks") {
+      throw new SettingsValidationError("source must be proxyscrape, geonode, both, or socks.");
+    }
+    const found = source === "socks" ? await importSocksLists() : await importProxyLists(source);
+    const existing = store.get().proxies || [];
+    const next = [...new Set([...existing, ...found])];
+    await store.update({ proxies: next });
+    return { added: next.length - existing.length, total: next.length, proxies: next };
+  });
+
+  app.post("/admin/proxies/mint", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    const settings = store.get();
+    if (!settings.providers[MINT_PROVIDER]) return reply.code(400).send({ error: { message: "No hanzo provider is configured." } });
+    const body = record(request.body) ? request.body : {};
+    const perProxy = typeof body.perProxy === "number" && body.perProxy > 0 ? Math.floor(body.perProxy) : 10;
+    const limit = typeof body.limit === "number" && body.limit > 0 ? Math.floor(body.limit) : 10;
+    const state = await loadPoolState();
+    const allProxies = settings.proxies || [];
+    const pool = body.socksOnly === true ? allProxies.filter((p) => p.startsWith("socks")) : allProxies;
+    const result = await mintFromProxies(pool, state, {
+      perProxy,
+      limit,
+      onProgress: async () => { await savePoolState(state); },
+      onKey: async (key) => { await store.update({ providers: { [MINT_PROVIDER]: { apiKeyChanges: { add: [key] } } } }); }
+    });
+    await savePoolState(state);
+    return { ...result, keysTotal: mintKeys(store.get()).length };
+  });
+
+  // Auto-refill: when a provider key pool runs low, mint through idle proxies.
+  // Proxies parked by wallet_signup_capped become candidates again once cappedUntil passes.
+  let mintBusy = false;
+  const autoMint = async () => {
+    if (mintBusy) return;
+    const settings = store.get();
+    const provider = settings.providers[MINT_PROVIDER];
+    const proxies = settings.proxies || [];
+    if (!provider || !proxies.length || process.env.AI_PROXY_AUTOMINT === "0") return;
+    mintBusy = true;
+    try {
+      const state = await loadPoolState();
+      const keys = mintKeys(settings);
+      if (!state.lastKeyRefresh || Date.now() - state.lastKeyRefresh > 120_000) await refreshKeyStatus(keys, state);
+      const healthy = healthyKeyCount(keys, state);
+      const ready = proxies.filter((proxy) => (state.proxies[proxy]?.cappedUntil ?? 0) <= Date.now());
+      if (healthy < mintTarget && ready.length) {
+        const need = Math.min(mintTarget - healthy, 40);
+        const result = await mintFromProxies(proxies, state, {
+          perProxy: Math.max(1, need),
+          limit: need,
+          onProgress: async () => { await savePoolState(state); },
+          onKey: async (key) => { await store.update({ providers: { [MINT_PROVIDER]: { apiKeyChanges: { add: [key] } } } }); }
+        });
+        if (result.minted.length || result.capped.length) {
+          app.log.info({ minted: result.minted.length, capped: result.capped.length, healthy }, "Hanzo key auto-mint");
+        }
+      }
+      await savePoolState(state);
+    } catch (error) {
+      app.log.warn({ message: error instanceof Error ? error.message : String(error) }, "Hanzo auto-mint failed");
+    } finally {
+      mintBusy = false;
+    }
+  };
+  const mintTimer = setInterval(() => { void autoMint(); }, 60_000);
+  mintTimer.unref?.();
+  app.addHook("onClose", async () => { clearInterval(mintTimer); });
+
 
   app.post<{ Params: { provider: string } }>("/admin/providers/:provider/test", async (request, reply) => {
     if (!authorize(request, reply)) return reply;
@@ -206,11 +456,31 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     if (cloudflare && !candidate.accountId?.trim()) throw new SettingsValidationError("Cloudflare requires an account ID.");
     for (const apiKey of providerKeyPool(candidate)) {
       try {
+        const pluginDiscovery = await plugins.discoverModels({
+          providerName: name,
+          provider: candidate,
+          apiKey,
+          fetch: fetchImpl,
+          timeoutMs
+        });
+        if (pluginDiscovery) {
+          const models = candidate.fixedModel ? [candidate.fixedModel] : pluginDiscovery.models;
+          result = {
+            ok: true,
+            message: pluginDiscovery.message || `Connected through plugin · ${models.length} models found.`,
+            models,
+            latencyMs: Date.now() - startedAt
+          };
+          await store.enableKey(name, apiKey);
+          break;
+        }
+
+        const defaultBaseUrl = name === "cloudflare" ? "" : providerBaseUrl(name, candidate);
         const discoveryUrl = cloudflare
           ? `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(candidate.accountId!.trim())}/ai/models/search?per_page=1000`
-          : `${providerBaseUrl(name, candidate)}/models`;
+          : `${plugins.baseUrl(name, candidate, defaultBaseUrl)}/models`;
         const response = await fetchImpl(discoveryUrl, {
-          headers: providerHeaders({ ...candidate, apiKey }),
+          headers: plugins.headers(name, { ...candidate, apiKey }, providerHeaders({ ...candidate, apiKey })),
           signal: AbortSignal.timeout(timeoutMs)
         });
         const body = await response.text();
@@ -238,6 +508,7 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
         // A locked provider must never advertise models it cannot route to.
         const models = candidate.fixedModel ? [candidate.fixedModel] : [...new Set(discovered)];
         result = { ok: true, status: response.status, message: `Connected successfully${models.length ? ` · ${models.length} models found` : ""}.`, models, latencyMs };
+        await store.enableKey(name, apiKey);
         break;
       } catch (error) {
         result = {
@@ -283,6 +554,9 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     return reply.code(404).send({ error: { message: "Not found.", type: "not_found" } });
   });
 
-  app.addHook("onClose", async () => proxy.close());
+  app.addHook("onClose", async () => {
+    proxy.close();
+    await usage.flush();
+  });
   return app;
 }

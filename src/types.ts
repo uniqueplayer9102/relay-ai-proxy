@@ -1,4 +1,46 @@
+import type { ReasoningEffort } from "./reasoning.js";
+
 export type AuthHeader = "Bearer" | "None";
+
+export interface KeyLimits {
+  /** Requests per rolling minute. */
+  rpm?: number;
+  /** Requests per rolling day. */
+  rpd?: number;
+  /** Tokens per rolling day. */
+  tpd?: number;
+}
+
+export interface UsageCounts {
+  rpm: number;
+  rpd: number;
+  tpd: number;
+}
+
+export interface UsageSnapshot {
+  providers: Record<string, UsageCounts>;
+  models: Record<string, UsageCounts>;
+}
+
+export interface DisabledKey {
+  /** Kept out of public settings; only its index and metadata are exposed. */
+  key: string;
+  reason: string;
+  disabledAt: string;
+  source: "auto" | "manual";
+}
+
+export interface PublicKeyState {
+  index: number;
+  disabled: boolean;
+  reason?: string;
+  disabledAt?: string;
+  source?: "auto" | "manual";
+  /** Limits saved on this key. Empty fields inherit the route or provider limit. */
+  limits?: KeyLimits;
+  /** Current rolling usage for this key. */
+  usage?: UsageCounts;
+}
 
 export interface ProviderSettings {
   enabled: boolean;
@@ -18,12 +60,20 @@ export interface ProviderSettings {
   chatViaResponses?: boolean;
   /** When set, every route using this provider must use this exact model. */
   fixedModel?: string;
+  /** Dead keys stay listed here until a manual or successful test re-enables them. */
+  disabledKeys?: DisabledKey[];
+  /** Default limits for every key without its own limit. */
+  limits?: KeyLimits;
+  /** Limits for one saved key, keyed by the key value. */
+  keyLimits?: Record<string, KeyLimits>;
 }
 
 export interface RouteSettings {
   provider: string;
   model: string;
   enabled: boolean;
+  /** Limits for this provider/model route. A key's own limit wins over this. */
+  limits?: KeyLimits;
 }
 
 export interface ServerSettings {
@@ -31,19 +81,24 @@ export interface ServerSettings {
   port: number;
   proxyApiKey: string;
   timeoutMs: number;
+  /** Default reasoning effort when a request does not set its own. */
+  reasoningEffort?: ReasoningEffort;
 }
 
 export interface Settings {
   server: ServerSettings;
   providers: Record<string, ProviderSettings>;
   models: Record<string, RouteSettings[]>;
+  /** Proxy list used for account minting. */
+  proxies?: string[];
   modelCatalogs?: Record<string, string[]>;
   modelAvailability?: Record<string, Record<string, boolean>>;
 }
 
-export interface PublicProviderSettings extends Omit<ProviderSettings, "apiKey" | "apiKeys"> {
+export interface PublicProviderSettings extends Omit<ProviderSettings, "apiKey" | "apiKeys" | "disabledKeys" | "keyLimits"> {
   hasApiKey: boolean;
   apiKeyCount: number;
+  keyStates: PublicKeyState[];
 }
 
 export interface PublicSettings {
@@ -51,11 +106,13 @@ export interface PublicSettings {
   server: Omit<ServerSettings, "proxyApiKey"> & { hasProxyApiKey: boolean };
   providers: Record<string, PublicProviderSettings>;
   models: Record<string, RouteSettings[]>;
+  proxies: string[];
   modelCatalogs?: Record<string, string[]>;
   modelAvailability?: Record<string, Record<string, boolean>>;
+  usage?: UsageSnapshot;
 }
 
-export interface ProviderSettingsUpdate extends Partial<Omit<ProviderSettings, "apiKey" | "apiKeys" | "upstreamApi">> {
+export interface ProviderSettingsUpdate extends Partial<Omit<ProviderSettings, "apiKey" | "apiKeys" | "upstreamApi" | "limits" | "keyLimits">> {
   /** Undefined keeps the preference; null removes the API restriction. */
   upstreamApi?: ProviderSettings["upstreamApi"] | null;
   /** Undefined keeps the current key, null clears it, and a string replaces it. */
@@ -66,11 +123,22 @@ export interface ProviderSettingsUpdate extends Partial<Omit<ProviderSettings, "
     replace?: Record<number, string>;
     remove?: number[];
   };
+  /** true disables a saved key, false re-enables it. Indices refer to the original pool. */
+  keyStatusChanges?: Record<number, boolean>;
+  /** null clears the provider default. */
+  limits?: KeyLimits | null;
+  /** Per-key limits by original pool index; null clears the key's own limit. */
+  keyLimitChanges?: Record<number, KeyLimits | null>;
 }
 
 export interface SettingsUpdate {
   revision?: number;
-  server?: Partial<Omit<ServerSettings, "proxyApiKey">> & { proxyApiKey?: string | null };
+  proxies?: string[];
+  server?: Partial<Omit<ServerSettings, "proxyApiKey" | "reasoningEffort">> & {
+    proxyApiKey?: string | null;
+    /** Empty string or null clears the default. */
+    reasoningEffort?: ReasoningEffort | "" | null;
+  };
   providers?: Record<string, ProviderSettingsUpdate>;
   /** Remove providers and all associated routes, catalogs and availability atomically. */
   removeProviders?: string[];

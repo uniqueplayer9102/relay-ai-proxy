@@ -5,6 +5,8 @@ dist.zip
 
 # Local secrets and deployment configuration
 settings.json
+settings.json.*
+*.bak
 tls.json
 .env
 .env.*
@@ -23,3 +25,12 @@ coverage/
 Thumbs.db
 .vscode/
 .idea/
+*hanzo*
+*Hanzo*
+
+# proxy pool runtime state (capped timers, health, key usage)
+proxies-state.json
+key-usage.json
+
+# saved chat transcripts
+conversations.jsonl

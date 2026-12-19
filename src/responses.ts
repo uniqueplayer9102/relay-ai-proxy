@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Transform, type TransformCallback } from "node:stream";
+import { cleanReasoningObject, type ReasoningOverride } from "./reasoning.js";
 
 type JsonObject = Record<string, unknown>;
 
@@ -38,7 +39,7 @@ function contentParts(content: unknown, role: "user" | "assistant"): JsonObject[
 }
 
 /** Convert an OpenAI chat-completion request to the Responses API shape. */
-export function toResponsesRequest(body: JsonObject, model: string): JsonObject {
+export function toResponsesRequest(body: JsonObject, model: string, reasoning?: ReasoningOverride): JsonObject {
   const instructions: string[] = [];
   const input: JsonObject[] = [];
   for (const value of array(body.messages)) {
@@ -75,6 +76,7 @@ export function toResponsesRequest(body: JsonObject, model: string): JsonObject 
     if (typeof body[field] === "number" || typeof body[field] === "boolean") result[field] = body[field];
   }
   if (body.stream === true) result.stream = true;
+  if (reasoning) result.reasoning = { ...(cleanReasoningObject(body.reasoning) ?? {}), effort: reasoning.effort };
 
   const tools = array(body.tools).flatMap((value) => {
     const tool = object(value);
@@ -117,6 +119,24 @@ function responseText(response: JsonObject): string {
   return text.join("");
 }
 
+function responseReasoningText(response: JsonObject): string {
+  const parts: string[] = [];
+  for (const value of array(response.output)) {
+    const item = object(value);
+    if (item?.type !== "reasoning") continue;
+    for (const source of [item.summary, item.content]) {
+      for (const rawPart of array(source)) {
+        const part = object(rawPart);
+        if (!part) continue;
+        if (["summary_text", "reasoning_text", "text"].includes(String(part.type)) && typeof part.text === "string") {
+          parts.push(part.text);
+        }
+      }
+    }
+  }
+  return parts.join("");
+}
+
 function responseToolCalls(response: JsonObject): JsonObject[] {
   return array(response.output).flatMap((value) => {
     const item = object(value);
@@ -130,8 +150,9 @@ function responseToolCalls(response: JsonObject): JsonObject[] {
 }
 
 /** Convert a Responses API result into an OpenAI chat completion. */
-export function fromResponsesResponse(response: JsonObject, publicModel: string): JsonObject {
+export function fromResponsesResponse(response: JsonObject, publicModel: string, includeReasoning = true): JsonObject {
   const toolCalls = responseToolCalls(response);
+  const reasoningContent = includeReasoning ? responseReasoningText(response) : "";
   const incomplete = object(response.incomplete_details);
   const finish = toolCalls.length ? "tool_calls" : response.status === "incomplete" && incomplete?.reason === "max_output_tokens" ? "length" : "stop";
   const usage = object(response.usage) ?? {};
@@ -147,6 +168,7 @@ export function fromResponsesResponse(response: JsonObject, publicModel: string)
       message: {
         role: "assistant",
         content: responseText(response) || null,
+        ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
         ...(toolCalls.length ? { tool_calls: toolCalls } : {})
       },
       finish_reason: finish,
@@ -170,7 +192,7 @@ export class ResponsesStreamTranslator extends Transform {
   private promptTokens = 0;
   private completionTokens = 0;
 
-  constructor(private readonly publicModel: string, private readonly includeUsage = false) {
+  constructor(private readonly publicModel: string, private readonly includeUsage = false, private readonly includeReasoning = true) {
     super();
   }
 
@@ -214,6 +236,13 @@ export class ResponsesStreamTranslator extends Transform {
         this.tools.set(key, this.toolIndex);
         this.start();
         this.chunk({ tool_calls: [{ index: this.toolIndex, id: String(item.call_id ?? item.id ?? `call_${this.toolIndex}`), type: "function", function: { name: String(item.name ?? "tool"), arguments: "" } }] });
+      }
+      return;
+    }
+    if ((type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") && typeof event.delta === "string") {
+      if (this.includeReasoning) {
+        this.start();
+        this.chunk({ reasoning_content: event.delta });
       }
       return;
     }
@@ -274,6 +303,6 @@ export class ResponsesStreamTranslator extends Transform {
   }
 }
 
-export function createResponsesStreamTransform(publicModel: string, includeUsage = false): ResponsesStreamTranslator {
-  return new ResponsesStreamTranslator(publicModel, includeUsage);
+export function createResponsesStreamTransform(publicModel: string, includeUsage = false, includeReasoning = true): ResponsesStreamTranslator {
+  return new ResponsesStreamTranslator(publicModel, includeUsage, includeReasoning);
 }

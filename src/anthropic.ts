@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Transform, type TransformCallback } from "node:stream";
+import { ANTHROPIC_MAX_OUTPUT_TOKENS, ANTHROPIC_THINKING_OUTPUT_HEADROOM, anthropicThinkingBudget, type ReasoningOverride } from "./reasoning.js";
 
 type JsonObject = Record<string, unknown>;
 
@@ -78,7 +79,7 @@ function toolMessageContent(content: unknown): string {
 }
 
 /** Convert an OpenAI chat-completion request into Anthropic's Messages API. */
-export function toAnthropicRequest(body: JsonObject, model: string): JsonObject {
+export function toAnthropicRequest(body: JsonObject, model: string, reasoning?: ReasoningOverride): JsonObject {
   const rawMessages = array(body.messages);
   if (!rawMessages.length) throw new Error("messages must contain at least one message.");
   const messages: JsonObject[] = [];
@@ -151,6 +152,17 @@ export function toAnthropicRequest(body: JsonObject, model: string): JsonObject 
     const name = object(object(choice)?.function)?.name;
     if (typeof name === "string") result.tool_choice = { type: "tool", name };
   }
+  if (reasoning && reasoning.effort !== "none") {
+    const budget = anthropicThinkingBudget(reasoning);
+    result.thinking = { type: "enabled", budget_tokens: budget };
+    // Anthropic requires max_tokens to be larger than the thinking budget.
+    const outputTokens = Math.max(maxTokens, budget + ANTHROPIC_THINKING_OUTPUT_HEADROOM);
+    result.max_tokens = Math.min(outputTokens, ANTHROPIC_MAX_OUTPUT_TOKENS);
+    // Thinking mode rejects temperature/top_p/forced tool_choice.
+    delete result.temperature;
+    delete result.top_p;
+    delete result.tool_choice;
+  }
   return result;
 }
 
@@ -169,13 +181,15 @@ function usage(response: JsonObject): JsonObject {
 }
 
 /** Convert a native Anthropic Messages response into an OpenAI chat completion. */
-export function fromAnthropicResponse(response: JsonObject, publicModel: string): JsonObject {
+export function fromAnthropicResponse(response: JsonObject, publicModel: string, includeReasoning = true): JsonObject {
   const text: string[] = [];
+  const thinking: string[] = [];
   const toolCalls: JsonObject[] = [];
   for (const value of array(response.content)) {
     const block = object(value);
     if (!block) continue;
     if (block.type === "text" && typeof block.text === "string") text.push(block.text);
+    if (includeReasoning && block.type === "thinking" && typeof block.thinking === "string") thinking.push(block.thinking);
     if (block.type === "tool_use") {
       toolCalls.push({
         id: String(block.id ?? `toolu_${toolCalls.length}`),
@@ -185,6 +199,7 @@ export function fromAnthropicResponse(response: JsonObject, publicModel: string)
     }
   }
   const message: JsonObject = { role: "assistant", content: text.join("") || null };
+  if (thinking.length) message.reasoning_content = thinking.join("");
   if (toolCalls.length) message.tool_calls = toolCalls;
   return {
     id: String(response.id ?? `chatcmpl-${randomUUID()}`),
@@ -212,7 +227,7 @@ export class AnthropicStreamTranslator extends Transform {
   private promptTokens = 0;
   private completionTokens = 0;
 
-  constructor(private readonly publicModel: string, private readonly includeUsage = false) {
+  constructor(private readonly publicModel: string, private readonly includeUsage = false, private readonly includeReasoning = true) {
     super();
   }
 
@@ -254,6 +269,8 @@ export class AnthropicStreamTranslator extends Transform {
         });
       } else if (block.type === "text" && typeof block.text === "string" && block.text) {
         this.chunk({ content: block.text });
+      } else if (this.includeReasoning && block.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
+        this.chunk({ reasoning_content: block.thinking });
       }
       return;
     }
@@ -262,6 +279,8 @@ export class AnthropicStreamTranslator extends Transform {
       const index = typeof event.index === "number" ? event.index : 0;
       if (delta.type === "text_delta" && typeof delta.text === "string") {
         this.chunk({ content: delta.text });
+      } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+        if (this.includeReasoning) this.chunk({ reasoning_content: delta.thinking });
       } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
         const tool = this.toolBlocks.get(index);
         if (tool !== undefined) this.chunk({ tool_calls: [{ index: tool, function: { arguments: delta.partial_json } }] });
@@ -327,6 +346,6 @@ export class AnthropicStreamTranslator extends Transform {
   }
 }
 
-export function createAnthropicStreamTransform(publicModel: string, includeUsage = false): AnthropicStreamTranslator {
-  return new AnthropicStreamTranslator(publicModel, includeUsage);
+export function createAnthropicStreamTransform(publicModel: string, includeUsage = false, includeReasoning = true): AnthropicStreamTranslator {
+  return new AnthropicStreamTranslator(publicModel, includeUsage, includeReasoning);
 }

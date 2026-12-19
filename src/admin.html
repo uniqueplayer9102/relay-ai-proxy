@@ -3,35 +3,35 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light dark">
   <title>Relay · AI Proxy</title>
   <link rel="stylesheet" href="/admin/admin.css">
   <script src="/admin/admin.js" defer></script>
 </head>
 <body>
   <section id="login-view" class="login-view">
-    <div class="login-glow"></div>
     <form id="login-form" class="login-card">
       <div class="brand brand-large"><span class="brand-mark">R</span><span>relay<span class="brand-dot">.</span></span></div>
-      <div class="eyebrow">LOCAL AI GATEWAY</div>
-      <h1>Welcome back.</h1>
+      <h1>Sign in</h1>
       <p class="muted">Enter your proxy API key to manage providers and model routes.</p>
-      <label class="field"><span>Proxy API key</span><input id="login-key" type="password" autocomplete="current-password" placeholder="Your proxy key" required autofocus></label>
+      <label class="field"><span>Proxy API key</span><input id="login-key" type="password" autocomplete="current-password" placeholder="Proxy key" required autofocus></label>
       <p id="login-error" class="form-error" role="alert"></p>
-      <button class="button primary full" type="submit">Open dashboard <span aria-hidden="true">→</span></button>
-      <p class="fine-print">Stored only in this browser tab. Provider keys never leave the proxy when loading settings.</p>
+      <button class="button primary full" type="submit">Open dashboard</button>
+      <p class="fine-print">Stored only in this browser tab. Provider keys never leave the proxy.</p>
     </form>
   </section>
 
   <div id="dashboard" class="dashboard" hidden>
     <aside class="sidebar">
-      <div class="brand"><span class="brand-mark">R</span><span>relay<span class="brand-dot">.</span></span><span class="local-badge">LOCAL</span></div>
+      <div class="brand"><span class="brand-mark">R</span><span>relay<span class="brand-dot">.</span></span></div>
       <nav class="navigation" aria-label="Dashboard">
-        <button class="nav-item active" data-view-target="overview"><span class="nav-icon">⌂</span>Overview</button>
-        <button class="nav-item" data-view-target="providers"><span class="nav-icon">◇</span>Providers</button>
-        <button class="nav-item" data-view-target="models"><span class="nav-icon">▱</span>Models</button>
-        <button class="nav-item" data-view-target="errors"><span class="nav-icon">!</span>Errors</button>
-        <button class="nav-item" data-view-target="settings"><span class="nav-icon">⚙</span>Settings</button>
+        <button class="nav-item active" data-view-target="overview">Overview</button>
+        <button class="nav-item" data-view-target="providers">Providers</button>
+        <button class="nav-item" data-view-target="models">Models</button>
+        <button class="nav-item" data-view-target="errors">Errors</button>
+        <button class="nav-item" data-view-target="proxies">Proxies</button>
+        <button class="nav-item" data-view-target="chats">Chats</button>
+        <button class="nav-item" data-view-target="settings">Settings</button>
       </nav>
       <div class="sidebar-bottom">
         <div class="runtime"><span class="status-dot online"></span><div><strong>Node.js proxy</strong><span id="runtime-status">Running locally</span></div></div>
@@ -42,14 +42,13 @@
     <div class="workspace">
       <header class="topbar">
         <div><p class="eyebrow" id="page-eyebrow">WORKSPACE</p><h1 id="page-title">Overview</h1><p id="page-description" class="page-description">Everything you need to run your AI gateway.</p></div>
-        <div class="topbar-actions"><span id="dirty-indicator" class="save-state">All changes saved</span><button id="save-settings" class="button primary" type="button">Save changes</button></div>
+        <div class="topbar-actions"><span id="dirty-indicator" class="save-state">All changes saved</span><button id="restart-server" class="button secondary small" type="button">Restart</button><button id="theme-toggle" class="button ghost small" type="button">Dark mode</button><button id="save-settings" class="button primary" type="button">Save changes</button></div>
       </header>
 
       <main class="content">
         <section id="view-overview" class="view">
           <div class="hero">
-            <div><span class="hero-kicker"><span class="status-dot online"></span> GATEWAY READY</span><h2>Your AI providers.<br><span>One front door.</span></h2><p>Route OpenAI-compatible requests through your providers, with automatic fallback when something goes wrong.</p><button class="button secondary" data-view-target="models">Configure a model <span>→</span></button></div>
-            <div class="hero-orbit" aria-hidden="true"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="orbit-core">R</div><span class="orbit-node node-one"></span><span class="orbit-node node-two"></span><span class="orbit-node node-three"></span></div>
+            <div><h2>Gateway overview</h2><p>Relay accepts OpenAI-compatible requests and forwards them to your providers. If one provider fails, it tries the next route.</p><button class="button secondary" data-view-target="models">Open models</button></div>
           </div>
           <div class="stats-grid">
             <article class="stat-card"><span class="stat-label">PUBLIC MODELS</span><strong id="stat-models">0</strong><span>available through your proxy</span></article>
@@ -57,7 +56,7 @@
             <article class="stat-card"><span class="stat-label">FALLBACK ROUTES</span><strong id="stat-routes">0</strong><span>across all public models</span></article>
           </div>
           <div class="overview-grid">
-            <article class="panel"><div class="panel-heading"><div><h3>Quick start</h3><p>Connect any OpenAI-compatible client.</p></div><span class="step-badge">01</span></div>
+            <article class="panel"><div class="panel-heading"><div><h3>Quick start</h3><p>Connect any OpenAI-compatible client.</p></div></div>
               <ol class="setup-steps"><li><span>1</span><div><strong>Add a provider key</strong><p>Choose a provider, paste its key, and test the connection.</p></div></li><li><span>2</span><div><strong>Create a public model</strong><p>Add one or more upstream routes in fallback order.</p></div></li><li><span>3</span><div><strong>Point your client here</strong><p>Use your proxy key as the OpenAI API key.</p></div></li></ol>
               <label class="field"><span>Base URL</span><div class="copy-field"><input id="base-url" readonly><button class="button icon-button" data-copy="base-url" title="Copy base URL">Copy</button></div></label>
             </article>
@@ -113,11 +112,30 @@
           <div id="errors-list" class="errors-list"></div>
         </section>
 
+        <section id="view-proxies" class="view" hidden>
+          <div class="section-intro"><div><h2>Proxy pool</h2><p>IPs used to create free accounts. Add proxies, check which are alive, and mint keys.</p></div><div class="catalog-toolbar"><button id="proxy-check" class="button secondary small">Check all</button><button id="proxy-import" class="button secondary small">Import from lists</button><button id="proxy-import-socks" class="button secondary small">Import SOCKS lists</button><button id="proxy-mint" class="button primary small">Mint keys</button></div></div>
+          <div class="info-banner"><span>i</span><p>Hanzo allows 10 new accounts per IP per 24 h. A capped proxy waits until its retry time, then is used again automatically.</p></div>
+          <article class="panel">
+            <div class="panel-heading"><div><h3>Add proxies</h3><p>One per line: host:port, http(s)://user:pass@host:port, socks5://host:port or socks4://host:port</p></div></div>
+            <label class="field"><span>Proxy addresses</span><textarea id="proxy-input" rows="4" spellcheck="false" placeholder="1.2.3.4:8080&#10;socks5://5.6.7.8:1080&#10;socks4://9.9.9.9:1080"></textarea></label>
+            <button id="proxy-add" class="button primary small" type="button">Add proxies</button> <button id="proxy-clear" class="button ghost small" type="button">Clear all</button>
+          </article>
+          <p id="proxy-summary" class="catalog-summary"></p>
+          <div id="proxy-list" class="errors-list"></div>
+        </section>
+
+        <section id="view-chats" class="view" hidden>
+          <div class="section-intro"><div><h2>Saved conversations</h2><p>Every chat the proxy relays is appended to <code>conversations.jsonl</code>: prompts, reasoning and replies.</p></div><div class="catalog-toolbar"><button id="refresh-chats" class="button secondary small">Refresh</button><button id="clear-chats" class="button danger small">Clear saved</button><button id="load-more-chats" class="button ghost small" hidden>Load more</button></div></div>
+          <p id="chats-summary" class="catalog-summary"></p>
+          <div id="chats-list" class="errors-list"></div>
+        </section>
+
         <section id="view-settings" class="view" hidden>
           <div class="section-intro"><div><h2>Proxy settings</h2><p>Manage local networking, request limits, and dashboard access.</p></div></div>
           <article class="panel settings-panel"><div class="panel-heading"><div><h3>Server</h3><p>Most changes apply immediately. Host and port changes require a restart.</p></div></div>
             <div class="form-grid two"><label class="field"><span>Host</span><input id="server-host" data-server="host" autocomplete="off"><small>Use 127.0.0.1 for local-only access.</small></label><label class="field"><span>Port</span><input id="server-port" data-server="port" type="number" min="1" max="65535"></label></div>
             <label class="field"><span>Upstream timeout per attempt (milliseconds)</span><input id="server-timeout" data-server="timeoutMs" type="number" min="1000" max="600000" step="1000"><small>Each fallback route gets its own timeout. Client disconnects cancel upstream requests.</small></label>
+            <label class="field"><span>Default reasoning effort</span><select id="server-reasoning" data-server="reasoningEffort"><option value="">Provider default</option><option value="none">None</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select><small>A client can override this per request with reasoning_effort, reasoning.effort, or thinking. Provider default sends nothing extra.</small></label>
           </article>
           <article class="panel settings-panel"><div class="panel-heading"><div><h3>Dashboard & API access</h3><p>This key protects both the admin API and OpenAI-compatible endpoints.</p></div></div>
             <button id="generate-proxy-key" class="button secondary small" type="button">Generate one sk- key</button>

@@ -5,6 +5,21 @@ export function providerKeyPool(provider: ProviderSettings): string[] {
   return [...new Set(provider.apiKeys?.length ? provider.apiKeys : [provider.apiKey])];
 }
 
+/** Saved keys that are not disabled, in saved order. */
+export function enabledKeyEntries(provider: ProviderSettings): Array<{ key: string; index: number }> {
+  const disabled = new Set((provider.disabledKeys || []).map((entry) => entry.key));
+  return providerKeyPool(provider)
+    .map((key, index) => ({ key, index }))
+    .filter((entry) => !disabled.has(entry.key));
+}
+
+/** A clear credential failure from a provider. */
+export function isKeyAuthFailure(status: number, message: string): boolean {
+  if (status === 401 || status === 403) return true;
+  if (status !== 400) return false;
+  return /invalid.{0,12}(api.?)?key|(api.?)?key.{0,20}(invalid|expired|revoked|disabled)|expired.{0,12}(key|token)|invalid.{0,12}(token|credential)|unauthorized|authentication failed/i.test(message);
+}
+
 export function routeAvailable(settings: Settings, route: RouteSettings): boolean {
   return route.enabled && Boolean(settings.providers[route.provider]?.enabled)
     && settings.modelAvailability?.[route.provider]?.[route.model] !== false;
