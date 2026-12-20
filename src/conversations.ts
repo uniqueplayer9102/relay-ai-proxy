@@ -156,13 +156,45 @@ function signature(buffer: Buffer): Buffer {
   return buffer.subarray(Math.max(0, buffer.length - TAIL_SIGNATURE_BYTES));
 }
 
+/** Last TAIL_SIGNATURE_BYTES of an existing tail + new bytes, without copying the whole line twice. */
+function extendSignature(tail: Buffer, appended: Buffer): Buffer {
+  const total = tail.length + appended.length;
+  if (total <= TAIL_SIGNATURE_BYTES) return Buffer.concat([tail, appended]);
+  const keep = TAIL_SIGNATURE_BYTES - appended.length;
+  if (keep <= 0) return appended.subarray(appended.length - TAIL_SIGNATURE_BYTES);
+  return Buffer.concat([tail.subarray(tail.length - keep), appended]);
+}
+
+/**
+ * Agents resend the same history every step, so the sha1 chain is identical
+ * request after request. A tiny bounded cache keyed by the message-list hash
+ * keeps the chain from being recomputed for every save.
+ */
+const HASH_CHAIN_CACHE_MAX = 16;
+const hashChainCache = new Map<string, string[]>();
+
 /** Hash chain over message JSON: hash[i] fingerprints messages[0..i]. */
 function messageHashes(messages: unknown[]): string[] {
+  const serialized = new Array<string>(messages.length);
+  for (let index = 0; index < messages.length; index += 1) serialized[index] = JSON.stringify(messages[index]);
+  const key = createHash("sha1").update(serialized.join("\n")).digest("base64");
+  const cached = hashChainCache.get(key);
+  if (cached && cached.length === messages.length) {
+    hashChainCache.delete(key);
+    hashChainCache.set(key, cached);
+    return cached;
+  }
   const hashes: string[] = new Array(messages.length);
   let previous = "";
   for (let index = 0; index < messages.length; index += 1) {
-    previous = createHash("sha1").update(previous).update("\n").update(JSON.stringify(messages[index])).digest("base64");
+    previous = createHash("sha1").update(previous).update("\n").update(serialized[index]).digest("base64");
     hashes[index] = previous;
+  }
+  hashChainCache.set(key, hashes);
+  while (hashChainCache.size > HASH_CHAIN_CACHE_MAX) {
+    const oldest = hashChainCache.keys().next().value;
+    if (oldest === undefined) break;
+    hashChainCache.delete(oldest);
   }
   return hashes;
 }
@@ -391,6 +423,8 @@ function indexBuffer(buffer: Buffer, baseOffset: number): { entries: IndexEntry[
 
 let cache: ConversationCache | undefined;
 let writeChain: Promise<void> = Promise.resolve();
+/** Directory created for the last appended path; avoids an mkdir syscall per save. */
+let lastMkdirPath = "";
 /** Appends still deciding whether they rotate, before they queue on writeChain. */
 const pendingAppends = new Set<Promise<void>>();
 
@@ -486,7 +520,7 @@ async function loadCache(): Promise<ConversationCache> {
             for (const [key, owner] of prefix) {
               if (!cache.prefix.has(key)) cache.prefix.set(key, owner);
             }
-            cache.tail = signature(Buffer.concat([cache.tail, appended]));
+            cache.tail = extendSignature(cache.tail, appended);
             cache.size = info.size;
             return cache;
           }
@@ -524,13 +558,16 @@ async function readTail(path: string, position: number, length: number): Promise
 }
 
 /** Rotate the active log to <file>.1 at the size cap so disk use stays bounded. */
-async function rotateIfNeeded(path: string, incomingBytes: number): Promise<void> {
-  try {
-    const info = await stat(path);
-    if (info.size + incomingBytes <= conversationsMaxBytes()) return;
-  } catch {
-    return;
+async function rotateIfNeeded(path: string, incomingBytes: number, knownSize?: number): Promise<void> {
+  let size = knownSize;
+  if (size === undefined) {
+    try {
+      size = (await stat(path)).size;
+    } catch {
+      return;
+    }
   }
+  if (size + incomingBytes <= conversationsMaxBytes()) return;
   const archived = `${path}.1`;
   try {
     await rm(archived, { force: true });
@@ -552,22 +589,23 @@ async function rotateIfNeeded(path: string, incomingBytes: number): Promise<void
  * another saved conversation's messages (agents resend the whole history on
  * every step), store only the new suffix plus a pointer to that base.
  */
-function encodeConversation(record: ConversationRecord, allowDelta = true): { line: string; messagesForSummarize: unknown } {
+function encodeConversation(record: ConversationRecord, allowDelta = true, fullLine?: string): { line: string; messagesForSummarize: unknown } {
   const messages = Array.isArray(record.messages) ? record.messages : undefined;
-  if (!allowDelta || !messages || messages.length < MESSAGE_CHECKPOINT_STEP) return { line: JSON.stringify(record) + "\n", messagesForSummarize: record.messages };
+  // The caller usually already serialized the record for the rotation check; reuse it.
+  const full = fullLine ?? JSON.stringify(record) + "\n";
+  if (!allowDelta || !messages || messages.length < MESSAGE_CHECKPOINT_STEP) return { line: full, messagesForSummarize: record.messages };
   const sizeOfMessages = Buffer.byteLength(JSON.stringify(messages));
-  if (sizeOfMessages < DELTA_MIN_MESSAGE_BYTES) return { line: JSON.stringify(record) + "\n", messagesForSummarize: record.messages };
+  if (sizeOfMessages < DELTA_MIN_MESSAGE_BYTES) return { line: full, messagesForSummarize: record.messages };
   const prefix = cache && cache.path === conversationsFilePath() ? cache.prefix : undefined;
-  if (!prefix) return { line: JSON.stringify(record) + "\n", messagesForSummarize: record.messages };
+  if (!prefix) return { line: full, messagesForSummarize: record.messages };
   const hashes = messageHashes(messages);
   const base = findPrefixBase(prefix, record.id, hashes);
-  if (!base || base.count >= messages.length) return { line: JSON.stringify(record) + "\n", messagesForSummarize: record.messages };
+  if (!base || base.count >= messages.length) return { line: full, messagesForSummarize: record.messages };
   const delta: ConversationRecord = { ...record, messages: messages.slice(base.count), messagesBase: base };
   const deltaLine = JSON.stringify(delta) + "\n";
-  const fullLine = JSON.stringify(record) + "\n";
   // Only keep the delta when it actually saves meaningful space.
-  if (Buffer.byteLength(fullLine) - Buffer.byteLength(deltaLine) < DELTA_MIN_SAVING_BYTES) {
-    return { line: fullLine, messagesForSummarize: record.messages };
+  if (Buffer.byteLength(full) - Buffer.byteLength(deltaLine) < DELTA_MIN_SAVING_BYTES) {
+    return { line: full, messagesForSummarize: record.messages };
   }
   return { line: deltaLine, messagesForSummarize: record.messages };
 }
@@ -615,28 +653,37 @@ export function recordConversation(record: ConversationRecord): Promise<void> {
   const append = (skipRotation = false): Promise<void> => {
     writeChain = writeChain
       .then(async () => {
-        await mkdir(dirname(path), { recursive: true });
+        // The directory usually exists after the first append; only create it once per path.
+        if (lastMkdirPath !== path) {
+          await mkdir(dirname(path), { recursive: true });
+          lastMkdirPath = path;
+        }
         // Make sure the in-memory prefix map matches the file before encoding a delta.
         if (!cache || cache.path !== path) await loadCache();
         // A delta must never point into a file that is about to rotate away, so only
         // use delta encoding when this append will stay in the same active file.
         const fullLine = JSON.stringify(recordToStore) + "\n";
         let willRotate = false;
+        let currentSize: number | undefined;
         if (!skipRotation) {
-          try { willRotate = (await stat(path)).size + Buffer.byteLength(fullLine) > conversationsMaxBytes(); } catch { willRotate = false; }
+          try {
+            currentSize = (await stat(path)).size;
+            willRotate = currentSize + Buffer.byteLength(fullLine) > conversationsMaxBytes();
+          } catch { willRotate = false; }
         }
-        const { line, messagesForSummarize } = encodeConversation(recordToStore, !willRotate);
-        const byteLength = Buffer.byteLength(line);
-        await rotateIfNeeded(path, byteLength);
+        const { line, messagesForSummarize } = encodeConversation(recordToStore, !willRotate, fullLine);
+        const lineBuffer = Buffer.from(line, "utf8");
+        const byteLength = lineBuffer.length;
+        await rotateIfNeeded(path, byteLength, currentSize);
         const offset = cache && cache.path === path && cache.size > 0 ? cache.size : 0;
-        await appendFile(path, line, "utf8");
+        await appendFile(path, lineBuffer);
         if (cache && cache.path === path) {
           const entry = { offset, length: byteLength - 1, summary: summarize(recordToStore, messagesForSummarize) };
           cache.entries.push(entry);
           cache.byId.set(entry.summary.id, entry);
           if (Array.isArray(messagesForSummarize)) addPrefixCheckpoints(cache.prefix, recordToStore.id, messagesForSummarize);
           cache.size += byteLength;
-          cache.tail = signature(Buffer.concat([cache.tail, Buffer.from(line, "utf8")]));
+          cache.tail = extendSignature(cache.tail, lineBuffer);
         }
       })
       .catch(() => {});
