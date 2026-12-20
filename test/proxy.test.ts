@@ -2254,6 +2254,41 @@ test("repeated chat histories are stored as message deltas and read back complet
   void stat;
 });
 
+test("stored conversations cap oversized message lists instead of exhausting the heap", async () => {
+  const { stat } = await import("node:fs/promises");
+  await clearConversations();
+  const big = "y".repeat(4000);
+  const messages = Array.from({ length: 400 }, (_, index) => ({
+    role: index % 2 === 0 ? "user" : "assistant",
+    content: `${index}: ${big}`
+  }));
+  const fullSize = Buffer.byteLength(JSON.stringify(messages));
+  assert.ok(fullSize > 1024 * 1024, `fixture should be a megabyte-scale history, got ${fullSize}`);
+  await recordConversation({
+    id: "capped-1", at: new Date().toISOString(), endpoint: "chat/completions", model: "agent", provider: "unorouter",
+    upstreamModel: "agent-upstream", stream: false, status: 200, durationMs: 1, messages, response: { content: "done" }
+  });
+  await flushConversationWrites();
+  const file = process.env.AI_PROXY_CONVERSATIONS_FILE as string;
+  const info = await stat(file);
+  const raw = await readFile(file, "utf8");
+  assert.ok(raw.length < 512 * 1024, `stored record should be capped, got ${raw.length} bytes for a ${fullSize} byte history`);
+  assert.ok(info.size < 512 * 1024);
+  const stored = JSON.parse(raw.trim()) as { messages: unknown[] };
+  assert.equal(Array.isArray(stored.messages), true);
+  assert.ok(stored.messages.length > 0 && stored.messages.length <= messages.length);
+  // The newest message survives in outline form so the log stays useful.
+  const lastStored = stored.messages[stored.messages.length - 1] as { role?: string; content?: string };
+  assert.equal(lastStored.role, "assistant");
+  assert.ok(lastStored.content && lastStored.content.includes("399:"));
+  // The stored row is still listed with a sane preview.
+  const page = await listConversations(10, 0);
+  const row = page.conversations.find((c) => c.id === "capped-1");
+  assert.ok(row);
+  assert.ok(row!.preview.length <= 160);
+  await clearConversations();
+});
+
 test("batch roll-up archives the oldest 1000 conversations as 00001.jsonl", async () => {
   await clearConversations();
   const rollRoot = join(temporaryDirectory, `roll-${crypto.randomUUID()}`);

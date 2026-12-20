@@ -66,6 +66,58 @@ function conversationsMaxBytes(): number {
   return Number.isFinite(configured) && configured >= 1024 ? Math.floor(configured) : DEFAULT_CONVERSATIONS_MAX_BYTES;
 }
 
+/**
+ * Per-record cap on stored message JSON (bytes of the `messages` field only).
+ * Agents resend their whole history every step; without a cap one request can
+ * queue a 10 MB (bodyLimit-sized) message list per completion, and bursts of
+ * those exhaust the Node heap inside the serialized write chain. Over-budget
+ * lists are kept in outline form (role + short preview per message) so the
+ * conversation is still listed and readable, just not byte-complete.
+ */
+const DEFAULT_STORED_MESSAGES_MAX_BYTES = 256 * 1024;
+const MESSAGE_PREVIEW_CHARS = 512;
+
+function storedMessagesMaxBytes(): number {
+  const configured = Number(process.env.AI_PROXY_STORED_MESSAGES_MAX_BYTES);
+  return Number.isFinite(configured) && configured >= 1024 ? Math.floor(configured) : DEFAULT_STORED_MESSAGES_MAX_BYTES;
+}
+
+/** Compact one message: keep the role and a short text preview, drop the rest. */
+function outlineMessage(message: unknown): unknown {
+  if (!isRecord(message)) return message;
+  const outline: Record<string, unknown> = { role: typeof message.role === "string" ? message.role : "unknown" };
+  const text = messageText(message.content);
+  if (text) outline.content = `${text.slice(0, MESSAGE_PREVIEW_CHARS)}${text.length > MESSAGE_PREVIEW_CHARS ? "…" : ""}`;
+  else if (message.content !== undefined) outline.content = "[omitted]";
+  if (typeof message.tool_call_id === "string") outline.tool_call_id = message.tool_call_id;
+  if (Array.isArray(message.tool_calls)) outline.tool_calls = `[${message.tool_calls.length} tool call(s) omitted]`;
+  return outline;
+}
+
+/** Shrink a conversation's messages until they fit the per-record budget. */
+export function capStoredMessages(messages: unknown): { messages: unknown; capped: boolean } {
+  if (messages === null || messages === undefined) return { messages, capped: false };
+  const budget = storedMessagesMaxBytes();
+  const measure = (value: unknown): number => Buffer.byteLength(JSON.stringify(value) ?? "null");
+  if (measure(messages) <= budget) return { messages, capped: false };
+  // First try dropping only the bulk: tool results and long contents.
+  if (Array.isArray(messages)) {
+    const outlined = messages.map(outlineMessage);
+    if (measure(outlined) <= budget) return { messages: outlined, capped: true };
+    // Still too big (huge message count): keep the newest messages as outlines.
+    const keep: unknown[] = [];
+    let used = 96; // headroom for JSON syntax
+    for (let index = outlined.length - 1; index >= 0; index -= 1) {
+      const size = measure(outlined[index]) + 2;
+      if (used + size > budget && keep.length > 0) break;
+      keep.unshift(outlined[index]);
+      used += size;
+    }
+    return { messages: keep, capped: true };
+  }
+  return { messages: outlineMessage(messages), capped: true };
+}
+
 interface IndexEntry {
   offset: number;
   length: number;
@@ -419,6 +471,10 @@ async function readFullRecord(current: ConversationCache, id: string, guard = ne
 /** Append one conversation; serialized so concurrent requests never interleave lines. */
 export function recordConversation(record: ConversationRecord): Promise<void> {
   const path = conversationsFilePath();
+  // Cap the stored message list first: a whole resent agent history can be
+  // bodyLimit-sized, and queuing those for append is what exhausted the heap.
+  const capped = capStoredMessages(record.messages);
+  const recordToStore: ConversationRecord = capped.capped ? { ...record, messages: capped.messages } : record;
   const append = (skipRotation = false): Promise<void> => {
     writeChain = writeChain
       .then(async () => {
@@ -427,21 +483,21 @@ export function recordConversation(record: ConversationRecord): Promise<void> {
         if (!cache || cache.path !== path) await loadCache();
         // A delta must never point into a file that is about to rotate away, so only
         // use delta encoding when this append will stay in the same active file.
-        const fullLine = JSON.stringify(record) + "\n";
+        const fullLine = JSON.stringify(recordToStore) + "\n";
         let willRotate = false;
         if (!skipRotation) {
           try { willRotate = (await stat(path)).size + Buffer.byteLength(fullLine) > conversationsMaxBytes(); } catch { willRotate = false; }
         }
-        const { line, messagesForSummarize } = encodeConversation(record, !willRotate);
+        const { line, messagesForSummarize } = encodeConversation(recordToStore, !willRotate);
         const byteLength = Buffer.byteLength(line);
         await rotateIfNeeded(path, byteLength);
         const offset = cache && cache.path === path && cache.size > 0 ? cache.size : 0;
         await appendFile(path, line, "utf8");
         if (cache && cache.path === path) {
-          const entry = { offset, length: byteLength - 1, summary: summarize(record, messagesForSummarize) };
+          const entry = { offset, length: byteLength - 1, summary: summarize(recordToStore, messagesForSummarize) };
           cache.entries.push(entry);
           cache.byId.set(entry.summary.id, entry);
-          if (Array.isArray(messagesForSummarize)) addPrefixCheckpoints(cache.prefix, record.id, messagesForSummarize);
+          if (Array.isArray(messagesForSummarize)) addPrefixCheckpoints(cache.prefix, recordToStore.id, messagesForSummarize);
           cache.size += byteLength;
           cache.tail = signature(Buffer.concat([cache.tail, Buffer.from(line, "utf8")]));
         }
@@ -457,7 +513,7 @@ export function recordConversation(record: ConversationRecord): Promise<void> {
   return stat(path)
     .then((info) => {
       // Estimate with the full record; a delta is only ever smaller, so this is conservative.
-      const estimate = Buffer.byteLength(JSON.stringify(record)) + 1;
+      const estimate = Buffer.byteLength(JSON.stringify(recordToStore)) + 1;
       return info.size + estimate > conversationsMaxBytes();
     }, () => false)
     .then(async (over) => {
