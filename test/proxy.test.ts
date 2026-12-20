@@ -1930,6 +1930,34 @@ test("client rate limit returns 429 with retry-after once the per-minute budget 
   await app.close();
 });
 
+test("X-Forwarded-For is trusted only from a loopback proxy, never from a public peer", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.server.rateLimitRpm = 1;
+  settings.server.trustProxy = true;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () =>
+    new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }] }), { status: 200, headers: { "content-type": "application/json" } }) });
+  const viaProxy = (forwardedFor: string, remoteAddress = "127.0.0.1") => app.inject({
+    method: "POST", url: "/v1/chat/completions",
+    headers: { ...authorization, "x-forwarded-for": forwardedFor },
+    remoteAddress,
+    payload: chatBody()
+  });
+  // Loopback proxy: distinct forwarded clients get distinct budgets.
+  const a1 = await viaProxy("203.0.113.10");
+  const b1 = await viaProxy("203.0.113.11");
+  const a2 = await viaProxy("203.0.113.10");
+  assert.equal(a1.statusCode, 200);
+  assert.equal(b1.statusCode, 200);
+  assert.equal(a2.statusCode, 429);
+  // A public peer claiming to be another client is not believed: it shares one budget by socket address.
+  const spoof1 = await viaProxy("198.51.100.1", "198.51.100.99");
+  const spoof2 = await viaProxy("198.51.100.2", "198.51.100.99");
+  assert.equal(spoof1.statusCode, 200);
+  assert.equal(spoof2.statusCode, 429, "a forged X-Forwarded-For from a public address must not bypass the limit");
+  await app.close();
+});
+
 test("Retry-After cooldowns are respected on retry; plain 429s are retried", async () => {
   // Hard: 429 with Retry-After parks the only key for the whole request, so no retry loop.
   const hard = configuration();

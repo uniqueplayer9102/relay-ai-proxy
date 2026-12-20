@@ -94,8 +94,9 @@ function record(value: unknown): value is Record<string, unknown> {
 
 export async function buildApp(store: SettingsStore, options: AppOptions = {}): Promise<FastifyInstance> {
   // Behind a reverse proxy the socket address is the proxy, not the client, so
-  // only trust X-Forwarded-For when the operator turned that on.
-  const trustProxy = store.get().server.trustProxy === true;
+  // trust X-Forwarded-For only when the operator turned it on, and only from
+  // private/loopback peers: a direct public client must not be able to forge it.
+  const trustProxy = store.get().server.trustProxy === true ? "loopback,linklocal,uniquelocal" : false;
   const app: FastifyInstance = options.tls
     ? Fastify({ logger: options.logger ?? true, bodyLimit: 10 * 1024 * 1024, https: options.tls, trustProxy }) as unknown as FastifyInstance
     : Fastify({ logger: options.logger ?? true, bodyLimit: 10 * 1024 * 1024, trustProxy });
