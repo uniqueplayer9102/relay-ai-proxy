@@ -2027,6 +2027,128 @@ test("the playground runs a prompt through the proxy and reports provider and ti
   await app.close();
 });
 
+test("/v1/messages accepts an Anthropic request and answers in Anthropic shape", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  let seenBody: Record<string, unknown> = {};
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async (_input, init) => {
+    seenBody = JSON.parse(String(init.body));
+    return new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: "hi there" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 }
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const response = await app.inject({
+    method: "POST", url: "/v1/messages",
+    headers: { "x-api-key": "test-proxy-key", "anthropic-version": "2023-06-01" },
+    payload: { model: "demo", max_tokens: 100, system: "be nice", messages: [{ role: "user", content: "hello" }] }
+  });
+  assert.equal(response.statusCode, 200);
+  const body = response.json();
+  assert.equal(body.type, "message");
+  assert.equal(body.role, "assistant");
+  assert.equal(body.stop_reason, "end_turn");
+  assert.equal(body.content[0].type, "text");
+  assert.equal(body.content[0].text, "hi there");
+  assert.equal(body.usage.input_tokens, 12);
+  assert.equal(body.usage.output_tokens, 3);
+  // The upstream saw OpenAI chat shape: system as a message, model replaced by the route model.
+  assert.equal(seenBody.model, "upstream-one");
+  assert.equal((seenBody.messages as Array<{ role: string; content: string }>)[0].role, "system");
+  assert.equal((seenBody.messages as Array<{ role: string; content: string }>)[1].content, "hello");
+  await app.close();
+});
+
+test("/v1/messages translates tools and tool_use blocks both ways", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  let seenBody: Record<string, unknown> = {};
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async (_input, init) => {
+    seenBody = JSON.parse(String(init.body));
+    return new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "read_file", arguments: "{\"path\":\"a.txt\"}" } }] }, finish_reason: "tool_calls" }],
+      usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 }
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const response = await app.inject({
+    method: "POST", url: "/v1/messages",
+    headers: { "x-api-key": "test-proxy-key" },
+    payload: {
+      model: "demo", max_tokens: 100,
+      messages: [{ role: "user", content: "read a" }],
+      tools: [{ name: "read_file", description: "read", input_schema: { type: "object", properties: { path: { type: "string" } } } }],
+      tool_choice: { type: "auto" }
+    }
+  });
+  assert.equal(response.statusCode, 200);
+  const body = response.json();
+  assert.equal(body.stop_reason, "tool_use");
+  const toolUse = body.content.find((block: any) => block.type === "tool_use");
+  assert.ok(toolUse, "tool_use block present");
+  assert.equal(toolUse.name, "read_file");
+  assert.deepEqual(toolUse.input, { path: "a.txt" });
+  // The outbound request carried an OpenAI tools array and tool_choice.
+  assert.equal((seenBody.tools as any[])[0].function.name, "read_file");
+  assert.equal(seenBody.tool_choice, "auto");
+  await app.close();
+});
+
+test("/v1/messages streams Anthropic SSE events from an OpenAI upstream", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  const upstreamBody = [
+    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}",
+    "",
+    "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}",
+    "",
+    "data: {\"choices\":[{\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}]}",
+    "",
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}",
+    "",
+    "data: [DONE]",
+    ""
+  ].join("\n") + "\n";
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () =>
+    new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(upstreamBody)); controller.close(); } }), { status: 200, headers: { "content-type": "text/event-stream" } }) });
+  const response = await app.inject({
+    method: "POST", url: "/v1/messages",
+    headers: { "x-api-key": "test-proxy-key" },
+    payload: { model: "demo", max_tokens: 50, stream: true, messages: [{ role: "user", content: "hi" }] }
+  });
+  assert.equal(response.statusCode, 200);
+  assert.match(response.headers["content-type"] || "", /text\/event-stream/);
+  assert.match(response.body, /event: message_start/);
+  assert.match(response.body, /event: content_block_delta/);
+  assert.match(response.body, /"text":"Hello"/);
+  assert.match(response.body, /event: message_stop/);
+  assert.equal(/data: \[DONE\]/.test(response.body), false, "Anthropic shape uses message_stop, not [DONE]");
+  await app.close();
+});
+
+test("/v1/messages rejects a missing key in Anthropic error shape", async () => {
+  const app = await buildApp(storeFor(), { logger: false });
+  const response = await app.inject({ method: "POST", url: "/v1/messages", payload: { model: "demo", max_tokens: 5, messages: [{ role: "user", content: "hi" }] } });
+  assert.equal(response.statusCode, 401);
+  assert.equal(response.json().type, "error");
+  assert.equal(response.json().error.type, "authentication_error");
+  await app.close();
+});
+
+test("CORS headers honour server.corsOrigins on the API routes", async () => {
+  const settings = configuration();
+  settings.server.corsOrigins = ["https://app.example.com"];
+  const app = await buildApp(storeFor(settings), { logger: false });
+  const preflight = await app.inject({ method: "OPTIONS", url: "/v1/models", headers: { origin: "https://app.example.com", "access-control-request-method": "POST" } });
+  assert.equal(preflight.statusCode, 204);
+  assert.equal(preflight.headers["access-control-allow-origin"], "https://app.example.com");
+  assert.match(String(preflight.headers["access-control-allow-headers"]), /x-api-key/);
+  const allowed = await app.inject({ method: "GET", url: "/v1/models", headers: { origin: "https://app.example.com", authorization: "Bearer test-proxy-key" } });
+  assert.equal(allowed.headers["access-control-allow-origin"], "https://app.example.com");
+  const blocked = await app.inject({ method: "GET", url: "/v1/models", headers: { origin: "https://evil.example.com", authorization: "Bearer test-proxy-key" } });
+  assert.equal(blocked.headers["access-control-allow-origin"], undefined);
+  await app.close();
+});
+
 test("Retry-After cooldowns are respected on retry; plain 429s are retried", async () => {
   // Hard: 429 with Retry-After parks the only key for the whole request, so no retry loop.
   const hard = configuration();

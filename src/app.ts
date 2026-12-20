@@ -295,6 +295,33 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     reply.header("referrer-policy", "no-referrer");
   });
 
+  // CORS for the API routes (optional, server.corsOrigins). The dashboard is
+  // same-origin and does not need it; this is for browser clients on other hosts.
+  const isApiPath = (path: string): boolean =>
+    path === "/v1" || path.startsWith("/v1/") || path.startsWith("/paid/v1/") || path.startsWith("/open/v1/");
+  const corsOriginFor = (request: FastifyRequest): string | undefined => {
+    const allowed = store.get().server.corsOrigins;
+    if (!allowed?.length) return undefined;
+    const origin = request.headers.origin;
+    if (!origin) return undefined;
+    if (allowed.includes("*")) return "*";
+    return allowed.includes(origin) ? origin : undefined;
+  };
+  app.addHook("onRequest", async (request, reply) => {
+    const path = request.raw.url?.split("?")[0] || "";
+    if (!isApiPath(path)) return;
+    const allow = corsOriginFor(request);
+    if (!allow) return;
+    reply.header("access-control-allow-origin", allow);
+    if (allow !== "*") reply.header("vary", "Origin");
+    if (request.method === "OPTIONS") {
+      reply.header("access-control-allow-methods", "GET, POST, OPTIONS");
+      reply.header("access-control-allow-headers", "authorization, content-type, x-api-key, anthropic-version, x-stainless-lang");
+      reply.header("access-control-max-age", "600");
+      return reply.code(204).send();
+    }
+  });
+
   // Admin writes must come from the dashboard origin. Requests without browser
   // headers (curl, scripts) still need the bearer key, so they are not blocked.
   app.addHook("onRequest", async (request, reply) => {
@@ -317,8 +344,16 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     }
   });
 
-  function authorize(request: FastifyRequest, reply: FastifyReply): boolean {
-    if (tokenMatches(request.headers.authorization, store.get().server.proxyApiKey)) return true;
+  function authorize(request: FastifyRequest, reply: FastifyReply, options: { anthropic?: boolean } = {}): boolean {
+    const expected = store.get().server.proxyApiKey;
+    // Anthropic clients send x-api-key instead of Authorization: Bearer.
+    const apiKeyHeader = request.headers["x-api-key"];
+    const supplied = typeof apiKeyHeader === "string" && apiKeyHeader ? apiKeyHeader : request.headers.authorization;
+    if (tokenMatches(supplied, expected)) return true;
+    if (options.anthropic) {
+      void reply.code(401).send({ type: "error", error: { type: "authentication_error", message: "Invalid or missing proxy API key." } });
+      return false;
+    }
     void reply.code(401).send(openAiError("Invalid or missing proxy API key.", "authentication_error", "invalid_api_key"));
     return false;
   }
@@ -399,8 +434,8 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
   const limiterPrune = setInterval(() => limiter.prune(), 5 * 60_000);
   limiterPrune.unref?.();
   app.addHook("onClose", async () => { clearInterval(limiterPrune); });
-  const forward = (endpoint: ProxyEndpoint) => async (request: FastifyRequest, reply: FastifyReply) => {
-    if (!authorize(request, reply)) return reply;
+  const forward = (endpoint: ProxyEndpoint, options: { anthropicInbound?: boolean } = {}) => async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!authorize(request, reply, { anthropic: options.anthropicInbound === true })) return reply;
     const limitRpm = store.get().server.rateLimitRpm;
     if (limitRpm) {
       const client = request.ip || "unknown";
@@ -414,7 +449,7 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
         ));
       }
     }
-    return proxy.forward(endpoint, request, reply);
+    return proxy.forward(endpoint, request, reply, options);
   };
 
   // /paid/v1 and /open/v1 are aliases for the same OpenAI-compatible surface as /v1.
@@ -423,7 +458,7 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
       object: "api",
       version: "v1",
       basePath: prefix,
-      endpoints: ["models", "chat/completions", "responses", "embeddings"]
+      endpoints: ["models", "chat/completions", "responses", "embeddings", "messages"]
     }));
 
     app.get(`${prefix}/models`, async (request, reply) => {
@@ -450,6 +485,8 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     app.post(`${prefix}/chat/completions`, forward("chat/completions"));
     app.post(`${prefix}/responses`, forward("responses"));
     app.post(`${prefix}/embeddings`, forward("embeddings"));
+    // Anthropic Messages clients point ANTHROPIC_BASE_URL here.
+    app.post(`${prefix}/messages`, forward("chat/completions", { anthropicInbound: true }));
   }
 
   app.get("/admin/session", async (request, reply) => {

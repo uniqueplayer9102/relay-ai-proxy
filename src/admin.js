@@ -463,6 +463,7 @@ function renderServerSettings() {
   $("#server-rate-limit").value = settings.server.rateLimitRpm || "";
   $("#server-trust-proxy").checked = settings.server.trustProxy === true;
   $("#server-answer-cache").value = settings.server.answerCacheTtlSec || "";
+  $("#server-cors").value = (settings.server.corsOrigins || []).join(", ");
   $("#server-reasoning").value = settings.server.reasoningEffort || "";
   $("#new-proxy-key").value = "";
   $("#proxy-key-status").textContent = settings.server.hasProxyApiKey ? "A proxy key is currently configured." : "No key is configured; this is only safe on localhost.";
@@ -631,6 +632,7 @@ function collectSettings() {
       rateLimitRpm: Number($("#server-rate-limit").value) || 0,
       trustProxy: $("#server-trust-proxy").checked,
       answerCacheTtlSec: Number($("#server-answer-cache").value) || 0,
+      corsOrigins: $("#server-cors").value.split(",").map(value => value.trim()).filter(Boolean),
       reasoningEffort: $("#server-reasoning").value || null
     },
     providers: {},

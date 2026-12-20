@@ -1,6 +1,7 @@
 import { Readable, Transform, type TransformCallback } from "node:stream";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { createAnthropicStreamTransform, fromAnthropicResponse, toAnthropicRequest } from "./anthropic.js";
+import { createOpenAiMessagesStream, estimateTokens, fromOpenAiChatCompletion, toOpenAiChatBody } from "./messages.js";
 import { recordAudit, type AuditAttempt, type AuditEntry, type AuditOutcome, type AuditTokens } from "./audit.js";
 import { KeyLeaseManager, type KeyLease } from "./key-pool.js";
 import { PluginRegistry } from "./plugins.js";
@@ -126,6 +127,10 @@ interface ForwardContext {
   /** Set on cacheable (non-streaming, TTL > 0) requests. */
   cacheKey?: string;
   cacheTtlMs?: number;
+  /** True when the client called /v1/messages and expects Anthropic-shaped output. */
+  anthropicInbound?: boolean;
+  /** Estimated prompt tokens of the inbound Anthropic request (for usage lines). */
+  inputTokens?: number;
 }
 
 interface RouteOutcome {
@@ -184,7 +189,8 @@ export class ProxyService {
   async forward(
     endpoint: ProxyEndpoint,
     request: FastifyRequest,
-    reply: FastifyReply
+    reply: FastifyReply,
+    options: { anthropicInbound?: boolean } = {}
   ): Promise<FastifyReply | undefined> {
     if (!isBody(request.body) || typeof request.body.model !== "string" || !request.body.model.trim()) {
       return reply.code(400).send(openAiError("A non-empty model is required.", "invalid_request_error", "model_required"));
@@ -192,12 +198,21 @@ export class ProxyService {
     const startedAt = Date.now();
     const publicModel = request.body.model;
     const settings = this.store.get();
-    const requestBodyRecord = request.body as Record<string, unknown>;
+    // An inbound Anthropic Messages request is converted to OpenAI chat shape
+    // once, then travels the normal route; every answer is translated back.
+    const anthropicInbound = options.anthropicInbound === true;
+    const inboundBody = request.body as Record<string, unknown>;
+    const requestBodyRecord = anthropicInbound ? toOpenAiChatBody(inboundBody, publicModel) : inboundBody;
+    const inputTokens = anthropicInbound ? estimateTokens(inboundBody) : 0;
     const streamingRequest = requestBodyRecord.stream === true;
+    const sendError = (status: number, message: string, type: string, code?: string): FastifyReply => {
+      if (!anthropicInbound) return reply.code(status).send(openAiError(message, type, code));
+      return reply.code(status).send({ type: "error", error: { type: anthropicErrorType(status, type), message } });
+    };
     const audit: AuditEntry = {
       requestId: String(request.id ?? ""),
       at: new Date(startedAt).toISOString(),
-      endpoint,
+      endpoint: anthropicInbound ? "messages" : endpoint,
       model: publicModel,
       stream: streamingRequest,
       outcome: "failed",
@@ -218,7 +233,7 @@ export class ProxyService {
     const routes = settings.models[publicModel];
     if (!routes) {
       completeAudit("client_error", 404);
-      return reply.code(404).send(openAiError(`Unknown model: ${publicModel}`, "invalid_request_error", "model_not_found"));
+      return sendError(404, `Unknown model: ${publicModel}`, "invalid_request_error", "model_not_found");
     }
     // An identical non-streaming request can be answered from the last response.
     const cacheTtlMs = (settings.server.answerCacheTtlSec ?? 0) * 1000;
@@ -249,7 +264,7 @@ export class ProxyService {
     } catch (error) {
       if (error instanceof ReasoningError) {
         completeAudit("client_error", 400);
-        return reply.code(400).send(openAiError(error.message, "invalid_request_error", "invalid_reasoning"));
+        return sendError(400, error.message, "invalid_request_error", "invalid_reasoning");
       }
       throw error;
     }
@@ -276,7 +291,7 @@ export class ProxyService {
     const candidates = routes.filter((route) => routeAvailable(settings, route) && routeSupportsEndpoint(settings, route, endpoint));
     if (!candidates.length) {
       completeAudit("no_provider", 503);
-      return reply.code(503).send(openAiError("This model has no enabled provider routes.", "api_error", "no_available_provider"));
+      return sendError(503, "This model has no enabled provider routes.", "api_error", "no_available_provider");
     }
     const ctx: ForwardContext = {
       endpoint,
@@ -293,7 +308,8 @@ export class ProxyService {
       saveConversation,
       audit,
       completeAudit,
-      ...(cacheKey && cacheTtlMs ? { cacheKey, cacheTtlMs } : {})
+      ...(cacheKey && cacheTtlMs ? { cacheKey, cacheTtlMs } : {}),
+      ...(anthropicInbound ? { anthropicInbound, inputTokens } : {})
     };
 
     // Authentication/model errors may use another key or route, but repeating
@@ -331,8 +347,12 @@ export class ProxyService {
       audit.provider = lastClientError.provider;
       completeAudit("client_error", lastClientError.status);
       reply.code(lastClientError.status);
-      reply.header("content-type", lastClientError.contentType);
       reply.header("x-ai-proxy-provider", lastClientError.provider);
+      if (anthropicInbound) {
+        reply.header("content-type", "application/json");
+        return reply.send(anthropicErrorBody(lastClientError.status, lastClientError.body));
+      }
+      reply.header("content-type", lastClientError.contentType);
       return reply.send(lastClientError.body);
     }
     // A pool parked by an upstream Retry-After is rate limited for the caller too,
@@ -340,13 +360,10 @@ export class ProxyService {
     if (limitReached || (retryAfterSeconds !== undefined && !lastClientError)) {
       completeAudit("key_limits", 429);
       if (retryAfterSeconds !== undefined) reply.header("retry-after", String(retryAfterSeconds));
-      return reply.code(429).send(openAiError(
-        "All API keys for this model reached their rate limits.",
-        "rate_limit_error",
-        "key_limits_reached"
-      ));
+      return sendError(429, "All API keys for this model reached their rate limits.", "rate_limit_error", "key_limits_reached");
     }
     completeAudit("failed", 502);
+    if (anthropicInbound) return sendError(502, "All enabled provider routes failed.", "api_error", "all_providers_failed");
     return reply.code(502).send({
       error: {
         message: "All enabled provider routes failed.",
@@ -609,15 +626,28 @@ export class ProxyService {
         if (streamingRequest && upstream.body) {
           const source = Readable.fromWeb(upstream.body as import("node:stream/web").ReadableStream);
           const includeUsage = isBody(ctx.requestBody.stream_options) && ctx.requestBody.stream_options.include_usage === true;
-          const stream = createAnthropicStreamTransform(publicModel, includeUsage, ctx.includeReasoning);
+          const openAiStream = createAnthropicStreamTransform(publicModel, includeUsage, ctx.includeReasoning);
+          if (ctx.anthropicInbound) {
+            // Anthropic upstream -> OpenAI chunks -> Anthropic Messages for the caller.
+            const messagesStream = createOpenAiMessagesStream(publicModel, ctx.includeReasoning, ctx.inputTokens ?? 0);
+            openAiStream.pipe(messagesStream);
+            handedOff = true;
+            this.scheduleIdleStream(source, openAiStream, newIdleResetStream, armIdleTimer, timeout);
+            this.finishTranslatedStream(ctx, messagesStream, route, lease, cleanup, () => clientDisconnected, "Anthropic stream interrupted", messagesStream);
+            reply.code(200);
+            reply.header("content-type", "text/event-stream; charset=utf-8");
+            reply.header("cache-control", "no-cache, no-transform");
+            reply.header("x-accel-buffering", "no");
+            return { kind: "handoff", reply: reply.send(messagesStream) };
+          }
           handedOff = true;
-          this.scheduleIdleStream(source, stream, newIdleResetStream, armIdleTimer, timeout);
-          this.finishTranslatedStream(ctx, stream, route, lease, cleanup, () => clientDisconnected, "Anthropic stream interrupted");
+          this.scheduleIdleStream(source, openAiStream, newIdleResetStream, armIdleTimer, timeout);
+          this.finishTranslatedStream(ctx, openAiStream, route, lease, cleanup, () => clientDisconnected, "Anthropic stream interrupted");
           reply.code(200);
           reply.header("content-type", "text/event-stream; charset=utf-8");
           reply.header("cache-control", "no-cache, no-transform");
           reply.header("x-accel-buffering", "no");
-          return { kind: "handoff", reply: reply.send(stream) };
+          return { kind: "handoff", reply: reply.send(openAiStream) };
         }
 
         const responseText = await upstream.text();
@@ -629,11 +659,13 @@ export class ProxyService {
         }
         const translated = fromAnthropicResponse(isBody(parsed) ? parsed : {}, publicModel, ctx.includeReasoning);
         const extracted = extractFromCompletion(translated);
-        const translatedBody = JSON.stringify(translated);
-        this.rememberAnswer(ctx, route, lease, translatedBody, 200, "application/json; charset=utf-8");
+        const translatedBody = ctx.anthropicInbound
+          ? JSON.stringify(fromOpenAiChatCompletion(translated, publicModel))
+          : JSON.stringify(translated);
+        if (!ctx.anthropicInbound) this.rememberAnswer(ctx, route, lease, translatedBody, 200, "application/json; charset=utf-8");
         this.recordUsage(ctx, route, lease, extracted, extracted.usage, tokenEstimate(ctx.requestBody) + tokenEstimate(extracted.content), 200, "success");
         reply.code(200);
-        reply.header("content-type", "application/json; charset=utf-8");
+        reply.header("content-type", ctx.anthropicInbound ? "application/json" : "application/json; charset=utf-8");
         return { kind: "handoff", reply: reply.send(translatedBody) };
       }
 
@@ -641,15 +673,27 @@ export class ProxyService {
         if (streamingRequest && upstream.body) {
           const source = Readable.fromWeb(upstream.body as import("node:stream/web").ReadableStream);
           const includeUsage = isBody(ctx.requestBody.stream_options) && ctx.requestBody.stream_options.include_usage === true;
-          const stream = createResponsesStreamTransform(publicModel, includeUsage, ctx.includeReasoning);
+          const openAiStream = createResponsesStreamTransform(publicModel, includeUsage, ctx.includeReasoning);
+          if (ctx.anthropicInbound) {
+            const messagesStream = createOpenAiMessagesStream(publicModel, ctx.includeReasoning, ctx.inputTokens ?? 0);
+            openAiStream.pipe(messagesStream);
+            handedOff = true;
+            this.scheduleIdleStream(source, openAiStream, newIdleResetStream, armIdleTimer, timeout);
+            this.finishTranslatedStream(ctx, messagesStream, route, lease, cleanup, () => clientDisconnected, "Responses stream interrupted", messagesStream);
+            reply.code(200);
+            reply.header("content-type", "text/event-stream; charset=utf-8");
+            reply.header("cache-control", "no-cache, no-transform");
+            reply.header("x-accel-buffering", "no");
+            return { kind: "handoff", reply: reply.send(messagesStream) };
+          }
           handedOff = true;
-          this.scheduleIdleStream(source, stream, newIdleResetStream, armIdleTimer, timeout);
-          this.finishTranslatedStream(ctx, stream, route, lease, cleanup, () => clientDisconnected, "Responses stream interrupted");
+          this.scheduleIdleStream(source, openAiStream, newIdleResetStream, armIdleTimer, timeout);
+          this.finishTranslatedStream(ctx, openAiStream, route, lease, cleanup, () => clientDisconnected, "Responses stream interrupted");
           reply.code(200);
           reply.header("content-type", "text/event-stream; charset=utf-8");
           reply.header("cache-control", "no-cache, no-transform");
           reply.header("x-accel-buffering", "no");
-          return { kind: "handoff", reply: reply.send(stream) };
+          return { kind: "handoff", reply: reply.send(openAiStream) };
         }
 
         const responseText = await upstream.text();
@@ -661,11 +705,42 @@ export class ProxyService {
         }
         const translated = fromResponsesResponse(isBody(parsed) ? parsed : {}, publicModel, ctx.includeReasoning);
         const extracted = extractFromCompletion(translated);
-        const translatedBody = JSON.stringify(translated);
-        this.rememberAnswer(ctx, route, lease, translatedBody, 200, "application/json; charset=utf-8");
+        const translatedBody = ctx.anthropicInbound
+          ? JSON.stringify(fromOpenAiChatCompletion(translated, publicModel))
+          : JSON.stringify(translated);
+        if (!ctx.anthropicInbound) this.rememberAnswer(ctx, route, lease, translatedBody, 200, "application/json; charset=utf-8");
         this.recordUsage(ctx, route, lease, extracted, extracted.usage, tokenEstimate(ctx.requestBody) + tokenEstimate(extracted.content), 200, "success");
         reply.code(200);
-        reply.header("content-type", "application/json; charset=utf-8");
+        reply.header("content-type", ctx.anthropicInbound ? "application/json" : "application/json; charset=utf-8");
+        return { kind: "handoff", reply: reply.send(translatedBody) };
+      }
+
+      if (ctx.anthropicInbound) {
+        // The client speaks Anthropic Messages; the provider spoke OpenAI.
+        if (streamingRequest && upstream.body) {
+          const source = Readable.fromWeb(upstream.body as import("node:stream/web").ReadableStream);
+          const stream = createOpenAiMessagesStream(publicModel, ctx.includeReasoning, ctx.inputTokens ?? 0);
+          handedOff = true;
+          this.scheduleIdleStream(source, stream, newIdleResetStream, armIdleTimer, timeout);
+          this.finishTranslatedStream(ctx, stream, route, lease, cleanup, () => clientDisconnected, "Messages stream interrupted", stream);
+          reply.code(200);
+          reply.header("content-type", "text/event-stream; charset=utf-8");
+          reply.header("cache-control", "no-cache, no-transform");
+          reply.header("x-accel-buffering", "no");
+          return { kind: "handoff", reply: reply.send(stream) };
+        }
+        const rawBody = await upstream.text();
+        const extracted = extractFromResponseText(rawBody);
+        let translated: unknown;
+        try {
+          translated = fromOpenAiChatCompletion(isBody(JSON.parse(rawBody)) ? JSON.parse(rawBody) as Record<string, unknown> : {}, publicModel);
+        } catch {
+          translated = fromOpenAiChatCompletion({}, publicModel);
+        }
+        const translatedBody = JSON.stringify(translated);
+        this.recordUsage(ctx, route, lease, extracted, extracted.usage, tokenEstimate(ctx.requestBody) + tokenEstimate(extracted.content), upstream.status, "success");
+        reply.code(upstream.status);
+        reply.header("content-type", "application/json");
         return { kind: "handoff", reply: reply.send(translatedBody) };
       }
 
@@ -742,10 +817,13 @@ export class ProxyService {
     lease: KeyLease | undefined,
     cleanup: () => void,
     clientDisconnected: () => boolean,
-    logLabel: string
+    logLabel: string,
+    collector?: { result(): ConversationResponse }
   ): void {
-    const acc = new SseAccumulator();
-    stream.on("data", (chunk: Buffer | string) => acc.feed(chunk));
+    // The Messages translator accumulates its own reply; the OpenAI translators emit
+    // OpenAI-shaped chunks, so fall back to the generic SSE accumulator for them.
+    const acc = collector ?? new SseAccumulator();
+    if (!collector) stream.on("data", (chunk: Buffer | string) => (acc as SseAccumulator).feed(chunk));
     stream.once("close", () => {
       cleanup();
       lease?.release();
@@ -1038,4 +1116,30 @@ export class ProxyService {
 
 function recordStreamIf(streaming: boolean): void {
   if (streaming) recordStream();
+}
+
+/** Map an OpenAI-style error type onto the Anthropic error vocabulary. */
+function anthropicErrorType(status: number, type: string): string {
+  if (status === 400 || type === "invalid_request_error") return "invalid_request_error";
+  if (status === 401) return "authentication_error";
+  if (status === 403) return "permission_error";
+  if (status === 404) return "not_found_error";
+  if (status === 429 || type === "rate_limit_error") return "rate_limit_error";
+  if (status === 529 || status === 503) return "overloaded_error";
+  if (status >= 500) return "api_error";
+  return "invalid_request_error";
+}
+
+/** Wrap an OpenAI-shaped error body (or an already Anthropic one) as an Anthropic error document. */
+function anthropicErrorBody(status: number, body: string): unknown {
+  let message = "Request failed.";
+  let type: string | undefined;
+  try {
+    const parsed = JSON.parse(body) as { error?: { message?: string; type?: string } };
+    if (parsed?.error?.message) message = parsed.error.message;
+    type = parsed?.error?.type;
+  } catch {
+    if (body.trim()) message = body.trim().slice(0, 400);
+  }
+  return { type: "error", error: { type: anthropicErrorType(status, type ?? ""), message } };
 }

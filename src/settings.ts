@@ -361,6 +361,25 @@ export function validateSettings(input: unknown): Settings {
     pricing = parsePricing(rawServer.pricing, "server.pricing");
   }
 
+  let corsOrigins: string[] | undefined;
+  if (rawServer.corsOrigins !== undefined && rawServer.corsOrigins !== null) {
+    if (!Array.isArray(rawServer.corsOrigins)) throw new SettingsValidationError("server.corsOrigins must be an array of origins.");
+    corsOrigins = rawServer.corsOrigins.map((value, index) => {
+      const origin = text(value, `server.corsOrigins[${index}]`, 400).trim();
+      if (origin === "*") return origin;
+      let parsed: URL;
+      try {
+        parsed = new URL(origin);
+      } catch {
+        throw new SettingsValidationError(`server.corsOrigins[${index}] must be an origin like https://example.com or "*".`);
+      }
+      if (parsed.pathname !== "/" || parsed.search || parsed.hash) {
+        throw new SettingsValidationError(`server.corsOrigins[${index}] must be an origin without a path or query.`);
+      }
+      return parsed.origin;
+    });
+  }
+
   let trustProxy: boolean | undefined;
   if (rawServer.trustProxy !== undefined && rawServer.trustProxy !== null && rawServer.trustProxy !== "") {
     trustProxy = boolean(rawServer.trustProxy, "server.trustProxy");
@@ -393,6 +412,7 @@ export function validateSettings(input: unknown): Settings {
       ...(rateLimitRpm === undefined || rateLimitRpm === 0 ? {} : { rateLimitRpm }),
       ...(trustProxy ? { trustProxy } : {}),
       ...(answerCacheTtlSec === undefined || answerCacheTtlSec === 0 ? {} : { answerCacheTtlSec }),
+      ...(corsOrigins?.length ? { corsOrigins } : {}),
       ...(pricing ? { pricing } : {}),
       ...(reasoningEffort === undefined ? {} : { reasoningEffort })
     },

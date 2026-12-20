@@ -101,6 +101,8 @@ export interface ServerSettings {
   trustProxy?: boolean;
   /** Seconds an identical non-streaming answer is replayed from cache. 0 disables the cache. */
   answerCacheTtlSec?: number;
+  /** Browser origins allowed to call the API routes (CORS). Empty disables CORS headers. */
+  corsOrigins?: string[];
   /** Estimated list prices used by the per-chat cost display. */
   pricing?: import("./pricing.js").PriceTable;
   /** Default reasoning effort when a request does not set its own. */
