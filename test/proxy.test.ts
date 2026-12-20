@@ -2289,7 +2289,7 @@ test("stored conversations cap oversized message lists instead of exhausting the
   await clearConversations();
 });
 
-test("batch roll-up archives the oldest 1000 conversations as 00001.jsonl", async () => {
+test("batch roll-up archives the oldest 100 conversations as 00001.jsonl", async () => {
   await clearConversations();
   const rollRoot = join(temporaryDirectory, `roll-${crypto.randomUUID()}`);
   const settings = configuration();
@@ -2305,14 +2305,14 @@ test("batch roll-up archives the oldest 1000 conversations as 00001.jsonl", asyn
     return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
   };
   const app = await buildApp(storeFor(settings), { logger: false, fetchImpl, rollRoot: () => rollRoot, autoRoll: false });
-  // Directly check the boundary: 999 conversations must not archive, the 1000th must.
+  // Directly check the boundary: 99 conversations must not archive, the 100th must.
   const exporter = new HuggingFaceExporter({
     getSettings: () => storeFor(settings).get(),
     fetchImpl,
     rollRoot: () => rollRoot,
     conversationsFile: () => process.env.AI_PROXY_CONVERSATIONS_FILE as string
   });
-  for (let index = 0; index < 999; index += 1) {
+  for (let index = 0; index < 99; index += 1) {
     await recordConversation({
       id: `roll-${index}`, at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
       upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
@@ -2322,23 +2322,23 @@ test("batch roll-up archives the oldest 1000 conversations as 00001.jsonl", asyn
   await flushConversationWrites();
   await exporter.maybeRoll(settings.huggingFace, "hf_roll_secret");
   assert.equal(uploaded.length, 0);
-  assert.equal((await listConversations(1, 0)).total, 999);
+  assert.equal((await listConversations(1, 0)).total, 99);
   await recordConversation({
-    id: "roll-999", at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+    id: "roll-99", at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
     upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
-    messages: [{ role: "user", content: "message 999" }], response: { content: "reply" }
+    messages: [{ role: "user", content: "message 99" }], response: { content: "reply" }
   });
   await flushConversationWrites();
   await exporter.maybeRoll(settings.huggingFace, "hf_roll_secret");
   assert.equal(uploaded.length, 1);
   assert.equal(uploaded[0].body.files[0].path, "00001.jsonl");
   const archived = await readFile(join(rollRoot, "00001.jsonl"), "utf8");
-  assert.equal(archived.trim().split("\n").length, 1000);
+  assert.equal(archived.trim().split("\n").length, 100);
   assert.equal(archived.includes("\"roll-0\""), true);
-  assert.equal(archived.includes("\"roll-999\""), true);
+  assert.equal(archived.includes("\"roll-99\""), true);
   assert.equal((await listConversations(1, 0)).total, 0);
   const config = await app.inject({ method: "GET", url: "/admin/export/huggingface", headers: authorization });
-  assert.equal(config.json().roll.batch, 1000);
+  assert.equal(config.json().roll.batch, 100);
   assert.equal(config.json().roll.archived, 1);
   assert.equal(config.json().roll.enabled, true);
   await app.close();

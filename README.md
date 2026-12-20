@@ -25,7 +25,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full request lifecycle, subsystem
 - **Prompt-cache accounting.** Cache read and write tokens from Anthropic and OpenAI/Responses usage objects are recorded per key, per model, and per request.
 - **Audit trail.** The newest 500 requests are kept in memory with request ID, route, key index, latency, tokens, cache use, and outcome.
 - **Admin dashboard.** Provider health, disabled-key summary, connection tests, masked key pools, route editing, request trail, error log, saved conversations, and safe live settings edits.
-- **Hugging Face export.** Upload the chat log on demand, or let Relay archive it automatically in numbered batches of 1000 conversations.
+- **Hugging Face export.** Upload the chat log on demand, or let Relay archive it automatically in numbered batches of 100 conversations.
 - **Proxy pool and key minting.** Check proxies, import public lists, and mint Hanzo keys through idle proxies on demand or on a timer.
 - **Optional HTTPS.** Built-in TLS from certificate files, or run behind a reverse proxy.
 
@@ -105,7 +105,7 @@ Most edits made through the dashboard apply immediately. **Host and port changes
 | `AI_PROXY_MAX_KEYS` | `1000` | API-key pool ceiling per provider |
 | `AI_PROXY_LOG_MAX_BYTES` | `52428800` | Rotate `errors.log` to `.1` past this size (minimum 1024) |
 | `AI_PROXY_CONVERSATIONS_MAX_BYTES` | `52428800` | Rotate `conversations.jsonl` to `.1` past this size (minimum 1024) |
-| `AI_PROXY_HF_ROLL_SIZE` | `1000` | Conversations per automatic Hugging Face archive batch |
+| `AI_PROXY_HF_ROLL_SIZE` | `100` | Conversations per automatic Hugging Face archive batch |
 | `AI_PROXY_HF_ROLL_ROOT` | `tmp/hf-roll` | Local folder for numbered archive files |
 | `AI_PROXY_MAX_CONTINUATIONS` | `5` | Maximum continuation requests for a cut passthrough stream |
 | `AI_PROXY_AUTOMINT` | on | Set to `0` to turn off the auto-mint timer |
@@ -197,7 +197,7 @@ The **Hugging Face export** card uploads chats to a dataset repo:
 - The card shows upload status, size, commit, and a link to the repo or commit. The line under it shows the batch size, how many batches are archived, whether automatic archiving is on, when the last batch ran, and the last roll error if any.
 - Failures name the step that failed (repo create, list repo files, preupload, LFS batch, LFS upload, LFS verify, commit) and the underlying network cause (`ENOTFOUND`, `UND_ERR_CONNECT_TIMEOUT`, TLS codes, …), with presigned URLs and the token removed. The manual roll endpoint answers 502 for upstream/network failures, 429 for Hub rate limits, 504 for timeouts, 507 for a full disk, 409 while another roll-up is running, and 400 for missing configuration.
 
-**Automatic batch archiving.** Once export is configured (repo and token) and the active `conversations.jsonl` holds at least `AI_PROXY_HF_ROLL_SIZE` conversations (1000 by default), Relay moves the oldest 1000 out of the active log and uploads them to `<repo folder>/00001.jsonl`. The next 1000 become `00002.jsonl`, and so on. The number is the highest existing local file or repo file plus one, so numbers never repeat. After a short delay triggered by proxy traffic, and also on a 5-minute timer, Relay checks the count and archives any full batch. A failed upload is retried with exponential backoff instead of on every request.
+**Automatic batch archiving.** Once export is configured (repo and token) and the active `conversations.jsonl` holds at least `AI_PROXY_HF_ROLL_SIZE` conversations (100 by default), Relay moves the oldest 100 out of the active log and uploads them to `<repo folder>/00001.jsonl`. The next 100 become `00002.jsonl`, and so on. The number is the highest existing local file or repo file plus one, so numbers never repeat. After a short delay triggered by proxy traffic, and also on a 5-minute timer, Relay checks the count and archives any full batch. A failed upload is retried with exponential backoff instead of on every request.
 
 Archiving is ordered so nothing is lost. Relay takes the batch out of the active log under the same serialization used for new appends as a non-numbered pending snapshot, uploads it, and renames it to `0000N.jsonl` only after the upload commits (the commit message is `Archive some stuff`; manual uploads use `Upload conversations.jsonl from relay ai-proxy`). If the upload fails or the Hub ignores the file, the batch is put back at the front of the active log and the next attempt reuses the same number. If `conversations.jsonl` would rotate at its 50 MB cap while chats still need archiving, Relay archives them first (any remaining count, not just a full batch); if that upload fails the rotation is postponed so the chats are not lost. Pending snapshots left by a crash or restart are restored on the next roll. Completed local copies stay in `tmp/hf-roll/` (override with `AI_PROXY_HF_ROLL_ROOT`) as a durable record and number counter. The manual **Upload conversations** button still uploads the whole active log to the configured path and does not touch archived batches.
 

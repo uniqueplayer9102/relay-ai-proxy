@@ -35,7 +35,7 @@ The proxy is self-hosted and runs as a single Node.js process with no database. 
 - Anthropic Messages translation, Responses translation for chat, Cloudflare Workers AI URL generation, and local provider plugins.
 - Prompt-cache token accounting for Anthropic and OpenAI/Responses usage shapes.
 - Newest-first error log, saved conversations list with detail view, in-memory per-request audit trail, and provider health that distinguishes a single failing key from a failing provider.
-- Background jobs for proxy checks, proxy imports, and manual key minting. Automatic Hugging Face batch archiving at 1000 conversations per file (`00001.jsonl`, `00002.jsonl`, …).
+- Background jobs for proxy checks, proxy imports, and manual key minting. Automatic Hugging Face batch archiving at 100 conversations per file (`00001.jsonl`, `00002.jsonl`, …).
 - Single process only. In-memory state is not shared across workers.
 - Settings API and admin API require the proxy key. Saved provider keys are never returned to the browser.
 

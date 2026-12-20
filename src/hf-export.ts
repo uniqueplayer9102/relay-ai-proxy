@@ -198,7 +198,7 @@ interface ExporterOptions {
   onError?: (message: string, error: unknown) => void;
 }
 
-const ROLL_SIZE_DEFAULT = 1000;
+const ROLL_SIZE_DEFAULT = 100;
 
 function maxBatchConversations(env: NodeJS.ProcessEnv): number {
   const configured = Number(env.AI_PROXY_HF_ROLL_SIZE);
@@ -324,7 +324,7 @@ export class HuggingFaceExporter {
 
   /**
    * Archive the oldest batch of conversations to the dataset repo once the
-   * active log holds at least AI_PROXY_HF_ROLL_SIZE of them (1000 by default).
+   * active log holds at least AI_PROXY_HF_ROLL_SIZE of them (100 by default).
    * Single-flight: concurrent callers get a "busy" outcome instead of racing.
    */
   maybeRoll(configOverride?: HuggingFaceSettings, tokenOverride?: string, batchLimit?: number): Promise<RollOutcome> {

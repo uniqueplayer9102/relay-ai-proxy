@@ -69,7 +69,7 @@ Key points about the pipeline:
 | `src/reasoning.ts` | Reasoning effort and budget normalization across the three upstream shapes. |
 | `src/plugins.ts` | Trusted local ES-module plugins for base URL, headers, request rewriting, and model discovery. |
 | `src/conversations.ts` | Append-only `conversations.jsonl` with a byte-range index cache, append-only re-indexing, size rotation to `.1`, and snapshot take/restore used by batch archiving. |
-| `src/hf-export.ts` | Manual background upload of `conversations.jsonl` and automatic batch archiving (`00001.jsonl`, `00002.jsonl`, … every `AI_PROXY_HF_ROLL_SIZE` conversations, default 1000) over the vendored Hub client in `src/hfnode.ts`. |
+| `src/hf-export.ts` | Manual background upload of `conversations.jsonl` and automatic batch archiving (`00001.jsonl`, `00002.jsonl`, … every `AI_PROXY_HF_ROLL_SIZE` conversations, default 100) over the vendored Hub client in `src/hfnode.ts`. |
 | `src/proxy-pool.ts` | Proxy liveness checks, public-list imports, SOCKS tunneling, and Hanzo account minting. |
 | `src/background-job.ts` | One-at-a-time background job state used by proxy check, proxy import, and manual minting. |
 | `src/error-log.ts` | `errors.log` with serialized append, size rotation to `.1`, and backward chunked tail reads. |
@@ -101,7 +101,7 @@ Settings are read through `store.get()`, which returns a defensive clone. `store
 | Proxy import | `POST /admin/proxies/import` | Returns 202; same job endpoint. Source: `proxyscrape`, `geonode`, `both`, or `socks`. |
 | Manual mint | `POST /admin/proxies/mint` | Returns 202; same job endpoint. |
 | Auto-mint | Every 60 s | Skips when `AI_PROXY_AUTOMINT=0`, provider missing/disabled, `providers.hanzo.autoMint === false`, or the pool is healthy. Last outcome is shown on the Proxies page and in `GET /admin/proxies`. |
-| Batch roll-up | ~200 ms after a successful proxy response, plus every 5 min | Archives the oldest 1000 conversations to `<repo>/00001.jsonl` once the active log reaches 1000. Uploads first, then confirms; a failed upload restores the batch to the front of the active log. Also runnable with `POST /admin/export/huggingface/roll`. |
+| Batch roll-up | ~200 ms after a successful proxy response, plus every 5 min | Archives the oldest 100 conversations to `<repo>/00001.jsonl` once the active log reaches 100. Uploads first, then confirms; a failed upload restores the batch to the front of the active log. Also runnable with `POST /admin/export/huggingface/roll`. |
 | Manual HF upload | `POST /admin/export/huggingface` | Uploads a snapshot of the whole active `conversations.jsonl` to the configured repo path. |
 | Health refresh (UI) | Every 15 s while visible | Updates provider dots, tooltips, and the disabled-key summary without re-rendering open provider editors. |
 
@@ -151,7 +151,7 @@ Health, leases, stats, and the audit ring live in process memory. Settings, usag
 | --- | --- | --- |
 | `AI_PROXY_LOG_MAX_BYTES` | 50 MB | Rotate `errors.log` to `.1` past this size (min 1024) |
 | `AI_PROXY_CONVERSATIONS_MAX_BYTES` | 50 MB | Rotate `conversations.jsonl` to `.1` past this size (min 1024) |
-| `AI_PROXY_HF_ROLL_SIZE` | 1000 | Conversations per automatic archive batch |
+| `AI_PROXY_HF_ROLL_SIZE` | 100 | Conversations per automatic archive batch |
 | `AI_PROXY_HF_ROLL_ROOT` | `tmp/hf-roll` | Local folder for numbered archive files |
 | `AI_PROXY_MAX_CONTINUATIONS` | 5 | Maximum SSE continuation re-requests |
 | `AI_PROXY_AUTOMINT` | on | Set to `0` to disable the auto-mint timer |

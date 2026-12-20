@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { createWriteStream } from "node:fs";
+import { once } from "node:events";
 import { appendFile, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
@@ -190,13 +192,28 @@ function mergeMessages(record: ConversationRecord, baseMessages: unknown): unkno
   return [...baseMessages.slice(0, record.messagesBase.count), ...record.messages];
 }
 
-function indexBuffer(buffer: Buffer, baseOffset: number): { entries: IndexEntry[]; byId: Map<string, IndexEntry>; prefix: Map<string, string>; fullMessages: Map<string, unknown>; needsRebuild: boolean } {
-  const entries: IndexEntry[] = [];
-  const byId = new Map<string, IndexEntry>();
-  const prefix = new Map<string, string>();
-  interface ParsedLine { offset: number; length: number; record: ConversationRecord }
-  const parsed: ParsedLine[] = [];
-  const records = new Map<string, ParsedLine>();
+interface LineRef {
+  offset: number;
+  length: number;
+  id: string;
+  baseId?: string;
+  baseCount?: number;
+}
+
+interface IndexedLines {
+  refs: LineRef[];
+  byId: Map<string, LineRef>;
+  needsRebuild: boolean;
+}
+
+/**
+ * Index a log by byte range only: ids, offsets and delta pointers. No message
+ * payloads are retained, so indexing a large log costs one record at a time.
+ */
+function indexLines(buffer: Buffer, baseOffset: number): IndexedLines {
+  const refs: LineRef[] = [];
+  const byId = new Map<string, LineRef>();
+  let needsRebuild = false;
   let start = 0;
   while (start < buffer.length) {
     let end = buffer.indexOf(10, start);
@@ -206,9 +223,13 @@ function indexBuffer(buffer: Buffer, baseOffset: number): { entries: IndexEntry[
       try {
         const record = JSON.parse(buffer.subarray(start, end).toString("utf8")) as ConversationRecord;
         if (record && typeof record.id === "string") {
-          const line = { offset: baseOffset + start, length, record };
-          parsed.push(line);
-          records.set(record.id, line);
+          const ref: LineRef = { offset: baseOffset + start, length, id: record.id };
+          if (record.messagesBase) {
+            ref.baseId = record.messagesBase.id;
+            ref.baseCount = record.messagesBase.count;
+          }
+          refs.push(ref);
+          byId.set(record.id, ref);
         }
       } catch {
         // skip a corrupted line
@@ -216,43 +237,149 @@ function indexBuffer(buffer: Buffer, baseOffset: number): { entries: IndexEntry[
     }
     start = end + 1;
   }
-  // Expand delta records against their bases within this buffer (memoized, cycle-safe).
-  const fullMessages = new Map<string, unknown>();
-  const expanding = new Set<string>();
-  let needsRebuild = false;
-  const expand = (line: ParsedLine): unknown => {
-    if (fullMessages.has(line.record.id)) return fullMessages.get(line.record.id);
-    let messages = line.record.messages;
-    const base = line.record.messagesBase;
-    if (base && Array.isArray(line.record.messages) && !expanding.has(line.record.id)) {
-      expanding.add(line.record.id);
-      try {
-        const baseLine = records.get(base.id);
-        if (baseLine) messages = mergeMessages(line.record, expand(baseLine));
-        else needsRebuild = true; // base lives outside this slice: caller should rebuild from the whole file
-      } finally {
-        expanding.delete(line.record.id);
-      }
-    }
-    fullMessages.set(line.record.id, messages);
-    return messages;
-  };
-  for (const line of parsed) {
-    const messages = expand(line);
-    const summary = summarize(messages === line.record.messages ? line.record : { ...line.record, messages });
-    const entry = { offset: line.offset, length: line.length, summary };
-    entries.push(entry);
-    byId.set(line.record.id, entry);
-    // Delta slices may only carry the suffix; their checkpoints are registered when the full list is known.
-    if (Array.isArray(messages)) addPrefixCheckpoints(prefix, line.record.id, messages);
-  }
-  // fullMessages: expanded message lists, used by takeOldestConversations to write standalone snapshots.
-  return { entries, byId, prefix, fullMessages, needsRebuild };
+  return { refs, byId, needsRebuild };
 }
 
-/** Full messages of a record id within an already-parsed buffer (handles delta chains). */
-function fullMessagesOf(parsed: ReturnType<typeof indexBuffer>, id: string): unknown {
-  return parsed.fullMessages.get(id);
+function readRecordFromBuffer(buffer: Buffer, ref: LineRef, baseOffset = 0): ConversationRecord | undefined {
+  const start = ref.offset - baseOffset;
+  try {
+    return JSON.parse(buffer.subarray(start, start + ref.length).toString("utf8")) as ConversationRecord;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Rough object-size estimate (bytes) for a value, without building a string. */
+function estimateBytes(value: unknown, depth = 0): number {
+  if (value === null || value === undefined) return 0;
+  if (typeof value === "string") return value.length + 16;
+  if (typeof value === "number" || typeof value === "boolean") return 16;
+  if (Array.isArray(value)) {
+    if (depth > 8) return value.length * 32;
+    let total = value.length * 16;
+    for (const item of value) total += estimateBytes(item, depth + 1);
+    return total;
+  }
+  if (typeof value === "object") {
+    if (depth > 8) return 64;
+    let total = 48;
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) total += key.length + 16 + estimateBytes(item, depth + 1);
+    return total;
+  }
+  return 32;
+}
+
+/**
+ * Expand a record to its full message list, following delta pointers. Expansions
+ * are memoized but bounded in bytes: a log of chained deltas must not pin every
+ * history in memory just to answer a list request.
+ */
+
+const EXPAND_BUDGET_BYTES = 16 * 1024 * 1024;
+
+interface ExpandDeps {
+  byId: Map<string, LineRef>;
+  memo: Map<string, unknown>;
+  memoBytes: { value: number };
+}
+
+/** Remember an expansion, evicting the oldest once the memo grows past the budget. */
+function rememberExpansion(deps: ExpandDeps, id: string, messages: unknown): void {
+  deps.memo.set(id, messages);
+  deps.memoBytes.value += estimateBytes(messages);
+  while (deps.memoBytes.value > EXPAND_BUDGET_BYTES && deps.memo.size > 1) {
+    const oldest = deps.memo.keys().next().value;
+    if (oldest === undefined) break;
+    const evicted = deps.memo.get(oldest);
+    if (evicted !== undefined) deps.memoBytes.value -= estimateBytes(evicted);
+    deps.memo.delete(oldest);
+  }
+}
+
+/** Expand a record to its full message list, following delta pointers, in a bounded memo. */
+function expandSync(
+  deps: ExpandDeps,
+  readRecord: (ref: LineRef) => ConversationRecord | undefined,
+  ref: LineRef,
+  guard: Set<string>,
+): unknown {
+  const cached = deps.memo.get(ref.id);
+  if (cached !== undefined) return cached;
+  if (guard.has(ref.id)) return undefined; // cycle: treat as a plain record
+  guard.add(ref.id);
+  const record = readRecord(ref);
+  let messages = record?.messages;
+  if (record?.messagesBase && Array.isArray(record.messages)) {
+    const baseRef = deps.byId.get(record.messagesBase.id);
+    if (baseRef) {
+      const baseMessages = expandSync(deps, readRecord, baseRef, guard);
+      if (baseMessages !== undefined) messages = mergeMessages(record, baseMessages);
+    }
+  }
+  guard.delete(ref.id);
+  if (messages !== undefined) rememberExpansion(deps, ref.id, messages);
+  return messages;
+}
+
+async function expandAsync(
+  deps: ExpandDeps,
+  readRecord: (ref: LineRef) => Promise<ConversationRecord | undefined>,
+  ref: LineRef,
+  guard: Set<string>,
+): Promise<unknown> {
+  const cached = deps.memo.get(ref.id);
+  if (cached !== undefined) return cached;
+  if (guard.has(ref.id)) return undefined;
+  guard.add(ref.id);
+  const record = await readRecord(ref);
+  let messages = record?.messages;
+  if (record?.messagesBase && Array.isArray(record.messages)) {
+    const baseRef = deps.byId.get(record.messagesBase.id);
+    if (baseRef) {
+      const baseMessages = await expandAsync(deps, readRecord, baseRef, guard);
+      if (baseMessages !== undefined) messages = mergeMessages(record, baseMessages);
+    }
+  }
+  guard.delete(ref.id);
+  if (messages !== undefined) rememberExpansion(deps, ref.id, messages);
+  return messages;
+}
+
+function indexBuffer(buffer: Buffer, baseOffset: number): { entries: IndexEntry[]; byId: Map<string, IndexEntry>; prefix: Map<string, string>; needsRebuild: boolean } {
+  const entries: IndexEntry[] = [];
+  const byId = new Map<string, IndexEntry>();
+  const prefix = new Map<string, string>();
+  const { refs, byId: lineById, needsRebuild: baseOutsideSlice } = indexLines(buffer, baseOffset);
+  const deps: ExpandDeps = { byId: lineById, memo: new Map(), memoBytes: { value: 0 } };
+  let needsRebuild = baseOutsideSlice;
+  // A delta whose base (or one of its bases) is not in this slice cannot be
+  // summarized correctly: the caller must rebuild from the whole file.
+  for (const ref of refs) {
+    if (!ref.baseId) continue;
+    const seen = new Set<string>();
+    let current: LineRef = ref;
+    while (current.baseId) {
+      if (seen.has(current.id)) { needsRebuild = true; break; }
+      seen.add(current.id);
+      const base = lineById.get(current.baseId);
+      if (!base) { needsRebuild = true; break; }
+      current = base;
+    }
+    if (needsRebuild) break;
+  }
+  const readRecord = (ref: LineRef) => readRecordFromBuffer(buffer, ref, baseOffset);
+  for (const ref of refs) {
+    const record = readRecord(ref);
+    if (!record) continue;
+    const messages = expandSync(deps, readRecord, ref, new Set()) ?? record.messages;
+    const summary = summarize(record, messages);
+    const entry = { offset: ref.offset, length: ref.length, summary };
+    entries.push(entry);
+    byId.set(record.id, entry);
+    // Delta slices may only carry the suffix; their checkpoints are registered when the full list is known.
+    if (Array.isArray(messages)) addPrefixCheckpoints(prefix, record.id, messages);
+  }
+  return { entries, byId, prefix, needsRebuild };
 }
 
 let cache: ConversationCache | undefined;
@@ -339,7 +466,7 @@ async function loadCache(): Promise<ConversationCache> {
         const prefixTail = await readTail(path, cache.size - cache.tail.length, cache.tail.length);
         if (prefixTail.equals(cache.tail)) {
           const appended = await readTail(path, cache.size, info.size - cache.size);
-          const { entries, prefix, fullMessages, needsRebuild } = indexBuffer(appended, cache.size);
+          const { entries, prefix, needsRebuild } = indexBuffer(appended, cache.size);
           if (!needsRebuild) {
             for (const entry of entries) {
               cache.entries.push(entry);
@@ -350,7 +477,6 @@ async function loadCache(): Promise<ConversationCache> {
             }
             cache.tail = signature(Buffer.concat([cache.tail, appended]));
             cache.size = info.size;
-            void fullMessages;
             return cache;
           }
           // A delta record points at a base outside the appended slice: rebuild from the whole file.
@@ -563,72 +689,166 @@ export interface TakenConversations {
  * snapshot file. Serialized with appends, so a concurrent request can neither
  * lose a line nor be archived early. Returns undefined when fewer are saved.
  */
-export function takeOldestConversations(count: number, snapshotPath: string): Promise<TakenConversations | undefined> {
+/**
+ * Move the oldest `count` conversations out of the active log and into a
+ * snapshot file. Serialized with appends, so a concurrent request can neither
+ * lose a line nor be archived early. Streams the snapshot and the rewritten log
+ * line by line: nothing is held in memory beyond one record at a time.
+ * Returns undefined when fewer are saved.
+ */
+export async function takeOldestConversations(count: number, snapshotPath: string): Promise<TakenConversations | undefined> {
   const path = conversationsFilePath();
   const operation = writeChain.then(async (): Promise<TakenConversations | undefined> => {
-    let buffer: Buffer;
+    let refs: LineRef[];
     try {
-      buffer = await readFile(path);
+      refs = await scanLineRefs(path);
     } catch {
       return undefined;
     }
-    const lines: string[] = [];
-    let start = 0;
-    while (start < buffer.length) {
-      let end = buffer.indexOf(10, start);
-      if (end === -1) end = buffer.length;
-      if (end > start) lines.push(buffer.subarray(start, end).toString("utf8"));
-      start = end + 1;
-    }
-    if (lines.length < count) return undefined;
-    const takenLines = lines.slice(0, count);
-    const kept = lines.slice(count);
-    // Snapshots are standalone: expand any delta record to its full message list
-    // (bases may live in the kept tail or in earlier taken lines).
-    const parsedBuffer = indexBuffer(buffer, 0);
-    const materialize = (raw: string): string => {
-      let line = raw;
-      try {
-        const record = JSON.parse(raw) as ConversationRecord;
-        if (record?.messagesBase && typeof record.id === "string") {
-          const full = fullMessagesOf(parsedBuffer, record.id);
-          if (full !== undefined) {
-            const merged: ConversationRecord = { ...record, messages: full };
-            delete merged.messagesBase;
-            line = JSON.stringify(merged);
-          }
-        }
-      } catch {
-        // keep the raw line if it cannot be parsed
-      }
-      return line;
-    };
-    const expanded = takenLines.map(materialize);
-    // Kept rows that pointed at a taken base must be materialized too, or their
-    // prefix would silently disappear from the active log.
-    const keptIds = new Set<string>();
-    for (const raw of kept) {
-      try {
-        const record = JSON.parse(raw) as ConversationRecord;
-        if (typeof record?.id === "string") keptIds.add(record.id);
-      } catch { /* ignore */ }
-    }
-    const keptSafe = kept.map((raw) => {
-      try {
-        const record = JSON.parse(raw) as ConversationRecord;
-        if (record?.messagesBase && !keptIds.has(record.messagesBase.id)) return materialize(raw);
-      } catch { /* ignore */ }
-      return raw;
-    });
+    if (refs.length < count) return undefined;
+    const taken = refs.slice(0, count);
+    const kept = refs.slice(count);
+    const takenIds = new Set(taken.map((ref) => ref.id));
+    const keptIds = new Set(kept.map((ref) => ref.id));
+    // Delta pointers always target an earlier row, so every row in the log is a
+    // valid base for the rows after it; index the whole batch plus the kept tail
+    // so a kept row that pointed into the batch can still be expanded.
+    const byId = new Map<string, LineRef>();
+    for (const ref of [...taken, ...kept]) byId.set(ref.id, ref);
+
     await mkdir(dirname(snapshotPath), { recursive: true });
-    const snapshotText = `${expanded.join("\n")}\n`;
-    await writeFile(snapshotPath, snapshotText, { encoding: "utf8", mode: 0o600 });
-    await replaceFile(path, keptSafe.length ? `${keptSafe.join("\n")}\n` : "");
+    const handle = await open(path, "r");
+    const memo = new Map<string, unknown>();
+    const memoBytes = { value: 0 };
+    const deps: ExpandDeps = { byId, memo, memoBytes };
+    const expand = (ref: LineRef, guard = new Set<string>()): Promise<unknown> =>
+      expandAsync(deps, async (r) => readRecordAtHandle(handle, r), ref, guard);
+
+    let bytes = 0;
+    const out = createWriteStream(snapshotPath, { mode: 0o600 });
+    try {
+      for (const ref of taken) {
+        const record = await readRecordAtHandle(handle, ref);
+        const messages = await expand(ref);
+        const merged = record?.messagesBase && messages ? { ...record, messages, messagesBase: undefined } : record;
+        const text = `${JSON.stringify(merged)}\n`;
+        bytes += Buffer.byteLength(text);
+        if (!out.write(text)) await once(out, "drain");
+      }
+      out.end();
+      await once(out, "finish");
+    } catch (error) {
+      out.destroy();
+      throw error;
+    }
+
+    // Rewrite the active log, flattening any kept row whose base did not survive.
+    const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+    const rewritten = createWriteStream(temporary, { mode: 0o600 });
+    try {
+      for (const ref of kept) {
+        const raw = await readLineAtHandle(handle, ref);
+        let line = raw;
+        try {
+          const record = JSON.parse(raw.toString("utf8")) as ConversationRecord;
+          // A kept row stays a delta when its base survived in the kept tail; it
+          // must be flattened when the base was archived or is missing entirely.
+          if (record?.messagesBase && !keptIds.has(record.messagesBase.id)) {
+            const messages = await expand(ref);
+            line = Buffer.from(`${JSON.stringify({ ...record, messages, messagesBase: undefined })}\n`);
+          }
+        } catch {
+          // keep the raw line if it cannot be parsed
+        }
+        if (!rewritten.write(line)) await once(rewritten, "drain");
+      }
+      rewritten.end();
+      await once(rewritten, "finish");
+    } catch (error) {
+      rewritten.destroy();
+      await rm(temporary, { force: true }).catch(() => undefined);
+      throw error;
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+    await rename(temporary, path);
     cache = undefined;
-    return { count: takenLines.length, bytes: Buffer.byteLength(snapshotText), snapshot: snapshotPath };
+    return { count: taken.length, bytes, snapshot: snapshotPath };
   });
   writeChain = operation.then(() => undefined, () => undefined);
   return operation;
+}
+
+/** Read one log line from a file handle at its indexed byte range. */
+async function readLineAtHandle(handle: Awaited<ReturnType<typeof open>>, ref: LineRef): Promise<Buffer> {
+  const buffer = Buffer.alloc(ref.length);
+  const { bytesRead } = await handle.read(buffer, 0, ref.length, ref.offset);
+  return buffer.subarray(0, bytesRead);
+}
+
+async function readRecordAtHandle(handle: Awaited<ReturnType<typeof open>>, ref: LineRef): Promise<ConversationRecord | undefined> {
+  try {
+    return JSON.parse((await readLineAtHandle(handle, ref)).toString("utf8")) as ConversationRecord;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Stream every line of a log as an indexed byte range, without holding payloads. */
+async function scanLineRefs(path: string): Promise<LineRef[]> {
+  const refs: LineRef[] = [];
+  const handle = await open(path, "r");
+  try {
+    const stat = await handle.stat();
+    const chunkSize = 1024 * 1024;
+    const chunk = Buffer.allocUnsafe(chunkSize);
+    let carry = Buffer.alloc(0);
+    let position = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(chunk, 0, chunkSize, position);
+      if (bytesRead === 0) break;
+      position += bytesRead;
+      const buffer = carry.length === 0 ? chunk.subarray(0, bytesRead) : Buffer.concat([carry, chunk.subarray(0, bytesRead)]);
+      let start = 0;
+      let newline: number;
+      while ((newline = buffer.indexOf(10, start)) >= 0) {
+        const line = buffer.subarray(start, newline);
+        try {
+          const record = JSON.parse(line.toString("utf8")) as ConversationRecord;
+          if (record && typeof record.id === "string") {
+            const ref: LineRef = { offset: position - buffer.length + start, length: line.length, id: record.id };
+            if (record.messagesBase) {
+              ref.baseId = record.messagesBase.id;
+              ref.baseCount = record.messagesBase.count;
+            }
+            refs.push(ref);
+          }
+        } catch {
+          // skip a corrupted line
+        }
+        start = newline + 1;
+      }
+      carry = buffer.subarray(start);
+    }
+    if (carry.length > 0) {
+      try {
+        const record = JSON.parse(carry.toString("utf8")) as ConversationRecord;
+        if (record && typeof record.id === "string") {
+          const ref: LineRef = { offset: position - carry.length, length: carry.length, id: record.id };
+          if (record.messagesBase) {
+            ref.baseId = record.messagesBase.id;
+            ref.baseCount = record.messagesBase.count;
+          }
+          refs.push(ref);
+        }
+      } catch {
+        // skip a truncated final line
+      }
+    }
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  return refs;
 }
 
 /** Put an archived snapshot back in front of the active log after a failed upload. */
