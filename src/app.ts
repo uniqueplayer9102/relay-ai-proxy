@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import { Agent, fetch as undiciFetch } from "undici";
 import { listAudit, resetAudit } from "./audit.js";
 import { BackgroundJob, type BackgroundJobStatus } from "./background-job.js";
 import { ErrorLog } from "./error-log.js";
@@ -109,7 +110,28 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
       // Test sockets and unusual transports may not expose a real TCP socket.
     }
   });
-  const fetchImpl = options.fetchImpl || fetch;
+  // Upstream keep-alive: undici's default drops idle sockets after 4 s, so an
+  // agent that pauses between turns pays a fresh TLS handshake on every step.
+  // A longer keep-alive keeps the provider connection warm across those pauses.
+  let upstreamAgent: Agent | undefined;
+  let fetchImpl: FetchImplementation;
+  if (options.fetchImpl) {
+    fetchImpl = options.fetchImpl;
+  } else {
+    const keepAliveMs = (() => {
+      const configured = Number(process.env.AI_PROXY_UPSTREAM_KEEPALIVE_MS);
+      return Number.isFinite(configured) && configured >= 0 ? Math.floor(configured) : 60_000;
+    })();
+    upstreamAgent = new Agent({
+      keepAliveTimeout: keepAliveMs,
+      keepAliveMaxTimeout: keepAliveMs * 4,
+      connections: 32,
+      pipelining: 1
+    });
+    const agent = upstreamAgent;
+    fetchImpl = ((url: string, init?: RequestInit) =>
+      (undiciFetch as unknown as (input: string, options?: RequestInit & { dispatcher?: Agent }) => Promise<Response>)(url, { ...init, dispatcher: agent })) as FetchImplementation;
+  }
   const errorLog = options.errorLog ?? new ErrorLog();
   const huggingFaceExporter = new HuggingFaceExporter({
     getSettings: () => store.get(),
@@ -1239,6 +1261,7 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
   app.addHook("onClose", async () => {
     proxy.close();
     await usage.flush();
+    await upstreamAgent?.close().catch(() => undefined);
   });
   return app;
 }

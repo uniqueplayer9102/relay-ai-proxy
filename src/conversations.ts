@@ -171,15 +171,27 @@ function extendSignature(tail: Buffer, appended: Buffer): Buffer {
  * keeps the chain from being recomputed for every save.
  */
 const HASH_CHAIN_CACHE_MAX = 16;
-const hashChainCache = new Map<string, string[]>();
+interface HistoryEntry {
+  hashes: string[];
+  /** Serialized message JSON (same order), reused by the size check and delta check. */
+  serialized: string[];
+  /** Bytes of the serialized message list, same as Buffer.byteLength(JSON.stringify(messages)). */
+  bytes: number;
+}
+const hashChainCache = new Map<string, HistoryEntry>();
 
 /** Hash chain over message JSON: hash[i] fingerprints messages[0..i]. */
 function messageHashes(messages: unknown[]): string[] {
+  return historyEntry(messages).hashes;
+}
+
+function historyEntry(messages: unknown[]): HistoryEntry {
   const serialized = new Array<string>(messages.length);
   for (let index = 0; index < messages.length; index += 1) serialized[index] = JSON.stringify(messages[index]);
-  const key = createHash("sha1").update(serialized.join("\n")).digest("base64");
+  const joined = serialized.join("\n");
+  const key = createHash("sha1").update(joined).digest("base64");
   const cached = hashChainCache.get(key);
-  if (cached && cached.length === messages.length) {
+  if (cached && cached.hashes.length === messages.length) {
     hashChainCache.delete(key);
     hashChainCache.set(key, cached);
     return cached;
@@ -190,13 +202,17 @@ function messageHashes(messages: unknown[]): string[] {
     previous = createHash("sha1").update(previous).update("\n").update(serialized[index]).digest("base64");
     hashes[index] = previous;
   }
-  hashChainCache.set(key, hashes);
+  // JSON.stringify(messages) is the array joined with commas and brackets, so its
+  // UTF-8 byte length is 2 + (n-1) commas + the bytes of each serialized item.
+  const bytes = messages.length === 0 ? 2 : 2 + (messages.length - 1) + serialized.reduce((total, item) => total + Buffer.byteLength(item), 0);
+  const entry: HistoryEntry = { hashes, serialized, bytes };
+  hashChainCache.set(key, entry);
   while (hashChainCache.size > HASH_CHAIN_CACHE_MAX) {
     const oldest = hashChainCache.keys().next().value;
     if (oldest === undefined) break;
     hashChainCache.delete(oldest);
   }
-  return hashes;
+  return entry;
 }
 
 /** Record the checkpoints of a full message list so later conversations can reuse the prefix. Earlier owners win. */
@@ -594,12 +610,11 @@ function encodeConversation(record: ConversationRecord, allowDelta = true, fullL
   // The caller usually already serialized the record for the rotation check; reuse it.
   const full = fullLine ?? JSON.stringify(record) + "\n";
   if (!allowDelta || !messages || messages.length < MESSAGE_CHECKPOINT_STEP) return { line: full, messagesForSummarize: record.messages };
-  const sizeOfMessages = Buffer.byteLength(JSON.stringify(messages));
-  if (sizeOfMessages < DELTA_MIN_MESSAGE_BYTES) return { line: full, messagesForSummarize: record.messages };
   const prefix = cache && cache.path === conversationsFilePath() ? cache.prefix : undefined;
   if (!prefix) return { line: full, messagesForSummarize: record.messages };
-  const hashes = messageHashes(messages);
-  const base = findPrefixBase(prefix, record.id, hashes);
+  const entry = historyEntry(messages);
+  if (entry.bytes < DELTA_MIN_MESSAGE_BYTES) return { line: full, messagesForSummarize: record.messages };
+  const base = findPrefixBase(prefix, record.id, entry.hashes);
   if (!base || base.count >= messages.length) return { line: full, messagesForSummarize: record.messages };
   const delta: ConversationRecord = { ...record, messages: messages.slice(base.count), messagesBase: base };
   const deltaLine = JSON.stringify(delta) + "\n";
@@ -697,7 +712,10 @@ export function recordConversation(record: ConversationRecord): Promise<void> {
   // waits for appends that have not reached the chain yet.
   const operation = stat(path)
     .then((info) => {
-      // Estimate with the full record; a delta is only ever smaller, so this is conservative.
+      // A delta is only ever smaller than the full record, so the full size is the
+      // conservative estimate. Small logs cannot reach the cap with one record under
+      // the per-record message budget, so skip the stringify in that common case.
+      if (info.size + storedMessagesMaxBytes() + 4096 < conversationsMaxBytes()) return false;
       const estimate = Buffer.byteLength(JSON.stringify(recordToStore)) + 1;
       return info.size + estimate > conversationsMaxBytes();
     }, () => false)
