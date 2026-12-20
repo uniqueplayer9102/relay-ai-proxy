@@ -1237,6 +1237,29 @@ test("conversation list is paged, leaves out bodies, and detail loads the full c
   await app.close();
 });
 
+test("the Hub commit gets a longer clock than ordinary API calls", async () => {
+  const { HubClient } = await import("../src/hfnode.js");
+  const original = AbortSignal.timeout;
+  const clocks: number[] = [];
+  (AbortSignal as unknown as { timeout: (ms: number) => AbortSignal }).timeout = (ms: number) => {
+    clocks.push(ms);
+    return original.call(AbortSignal, ms);
+  };
+  try {
+    const fetchImpl = (async () => new Response(JSON.stringify({ commitOid: "abc" }), { status: 200, headers: { "content-type": "application/json" } })) as typeof fetch;
+    const client = new HubClient({ endpoint: "https://huggingface.co", token: "hf_token", fetchImpl });
+    await client.commit({ repoId: "alice/chats", revision: "main", ndjson: [{ key: "file", value: { path: "a.jsonl", encoding: "base64", content: "e30=" } }], summary: "s" });
+    assert.deepEqual(clocks, [5 * 60_000], "commit uses its own longer timeout");
+    process.env.AI_PROXY_HF_COMMIT_TIMEOUT_MS = "120000";
+    clocks.length = 0;
+    await client.commit({ repoId: "alice/chats", revision: "main", ndjson: [{ key: "file", value: { path: "a.jsonl", encoding: "base64", content: "e30=" } }], summary: "s" });
+    assert.deepEqual(clocks, [120_000], "AI_PROXY_HF_COMMIT_TIMEOUT_MS overrides it");
+  } finally {
+    delete process.env.AI_PROXY_HF_COMMIT_TIMEOUT_MS;
+    (AbortSignal as unknown as { timeout: (ms: number) => AbortSignal }).timeout = original;
+  }
+});
+
 test("LFS uploads send a sized body, never chunked transfer encoding", async () => {
   const { uploadFiles } = await import("../src/hfnode.js");
   const file = join(temporaryDirectory, `lfs-${crypto.randomUUID()}.jsonl`);

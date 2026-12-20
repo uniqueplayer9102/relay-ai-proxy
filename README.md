@@ -106,6 +106,8 @@ Most edits made through the dashboard apply immediately. **Host and port changes
 | `AI_PROXY_LOG_MAX_BYTES` | `52428800` | Rotate `errors.log` to `.1` past this size (minimum 1024) |
 | `AI_PROXY_CONVERSATIONS_MAX_BYTES` | `52428800` | Rotate `conversations.jsonl` to `.1` past this size (minimum 1024) |
 | `AI_PROXY_HF_ROLL_SIZE` | `100` | Conversations per automatic Hugging Face archive batch |
+| `AI_PROXY_HF_COMMIT_TIMEOUT_MS` | `300000` | Timeout for the Hub commit that carries an archive upload |
+| `AI_PROXY_HF_LFS_TIMEOUT_MS` | `600000` | Timeout for each raw LFS transfer request |
 | `AI_PROXY_HF_ROLL_ROOT` | `tmp/hf-roll` | Local folder for numbered archive files |
 | `AI_PROXY_MAX_CONTINUATIONS` | `5` | Maximum continuation requests for a cut passthrough stream |
 | `AI_PROXY_AUTOMINT` | on | Set to `0` to turn off the auto-mint timer |

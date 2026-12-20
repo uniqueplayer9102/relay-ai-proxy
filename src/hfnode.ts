@@ -39,7 +39,15 @@ const LFS_HEADERS = {
   "Content-Type": "application/vnd.git-lfs+json"
 };
 const DEFAULT_TIMEOUT_MS = 30_000;
+/** The commit call carries the whole archive body, so it gets a longer clock than other API calls. */
+const COMMIT_TIMEOUT_MS = 5 * 60_000;
 const LFS_TIMEOUT_MS = 10 * 60_000;
+
+/** Per-call timeout overrides, so a slow link can be tuned without a code change. */
+function envTimeoutMs(name: string, fallback: number): number {
+  const configured = Number(process.env[name]);
+  return Number.isFinite(configured) && configured >= 1000 ? Math.floor(configured) : fallback;
+}
 /** Above this size a single in-memory LFS PUT is refused with a clear error instead of running out of memory. */
 const MAX_SINGLE_LFS_BYTES = 512 * 1024 * 1024;
 /** Regular (base64) commits cannot carry multi-hundred-MB files; fail early with a clear message. */
@@ -251,6 +259,7 @@ async function requestJson<T>(
     fetchImpl: FetchLike;
     retries?: number;
     stage?: string;
+    timeoutMs?: number;
   }
 ): Promise<T> {
   const stage = options.stage ?? "Hugging Face request";
@@ -313,7 +322,7 @@ export class HubClient {
     return `${this.endpoint}${pathname}`;
   }
 
-  private json<T>(pathname: string, options: { method?: string; headers?: Record<string, string>; body?: string } = {}, stage = "Hugging Face request", retries?: number): Promise<T> {
+  private json<T>(pathname: string, options: { method?: string; headers?: Record<string, string>; body?: string; timeoutMs?: number } = {}, stage = "Hugging Face request", retries?: number): Promise<T> {
     const effectiveRetries = retries ?? this.retries;
     return requestJson<T>(this.url(pathname), {
       ...options,
@@ -380,7 +389,8 @@ export class HubClient {
     return this.json(`/api/datasets/${repoId}/commit/${encodeURIComponent(revision)}`, {
       method: "POST",
       headers: { "Content-Type": "application/x-ndjson" },
-      body: lines.join("\n") + "\n"
+      body: lines.join("\n") + "\n",
+      timeoutMs: envTimeoutMs("AI_PROXY_HF_COMMIT_TIMEOUT_MS", COMMIT_TIMEOUT_MS)
     }, "commit", 0);
   }
 }
@@ -480,7 +490,7 @@ async function lfsRequest(
   init: RequestInit,
   options: { stage: string; fetchImpl: FetchLike; retries?: number; timeoutMs?: number; secrets?: string[] }
 ): Promise<Response> {
-  const { stage, fetchImpl, retries = 2, timeoutMs = LFS_TIMEOUT_MS, secrets = [] } = options;
+  const { stage, fetchImpl, retries = 2, timeoutMs = envTimeoutMs("AI_PROXY_HF_LFS_TIMEOUT_MS", LFS_TIMEOUT_MS), secrets = [] } = options;
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     let response: Response;
