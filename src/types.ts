@@ -97,6 +97,8 @@ export interface ServerSettings {
   timeoutMs: number;
   /** Client requests per minute per IP across the proxy routes. 0 disables the limiter. */
   rateLimitRpm?: number;
+  /** Trust X-Forwarded-For from a local reverse proxy when deriving the client address. */
+  trustProxy?: boolean;
   /** Default reasoning effort when a request does not set its own. */
   reasoningEffort?: ReasoningEffort;
 }

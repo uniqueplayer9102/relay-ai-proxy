@@ -2412,6 +2412,30 @@ test("batch roll-up archives the oldest 100 conversations as 00001.jsonl", async
   await app.close();
 });
 
+test("a conversation line spanning the 1 MB scan boundary is archived intact", async () => {
+  const { takeOldestConversations } = await import("../src/conversations.js");
+  await clearConversations();
+  const file = process.env.AI_PROXY_CONVERSATIONS_FILE as string;
+  // A first record just under the scan chunk, then one huge record that must
+  // cross the 1 MB boundary the scanner reads in.
+  const pad = "a".repeat(1024 * 1024 - 600);
+  const big = "b".repeat(1024 * 1024 + 4096);
+  const make = (id: string, content: string) => ({
+    id, at: new Date().toISOString(), endpoint: "chat/completions", model: "demo", provider: "unorouter",
+    upstreamModel: "upstream-one", stream: false, status: 200, durationMs: 1,
+    messages: [{ role: "user", content }], response: { content: "reply" }
+  });
+  await writeFile(file, `${JSON.stringify(make("pad-1", pad))}\n${JSON.stringify(make("span-2", big))}\n`, "utf8");
+  const snapshot = join(temporaryDirectory, `boundary-${crypto.randomUUID()}.jsonl`);
+  const taken = await takeOldestConversations(2, snapshot);
+  assert.equal(taken?.count, 2);
+  const rows = (await readFile(snapshot, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1].id, "span-2");
+  assert.equal(rows[1].messages[0].content.length, big.length, "the long record survives the chunk boundary");
+  await clearConversations();
+});
+
 test("a failed roll-up upload puts the archived conversations back", async () => {
   await clearConversations();
   const rollRoot = join(temporaryDirectory, `roll-fail-${crypto.randomUUID()}`);

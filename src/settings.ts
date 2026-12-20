@@ -322,6 +322,11 @@ export function validateSettings(input: unknown): Settings {
     huggingFace = parseHuggingFaceConfig(root.huggingFace);
   }
 
+  let trustProxy: boolean | undefined;
+  if (rawServer.trustProxy !== undefined && rawServer.trustProxy !== null && rawServer.trustProxy !== "") {
+    trustProxy = boolean(rawServer.trustProxy, "server.trustProxy");
+  }
+
   let rateLimitRpm: number | undefined;
   if (rawServer.rateLimitRpm !== undefined && rawServer.rateLimitRpm !== null && rawServer.rateLimitRpm !== "") {
     rateLimitRpm = numberInRange(rawServer.rateLimitRpm, "server.rateLimitRpm", 0, 100_000);
@@ -342,6 +347,7 @@ export function validateSettings(input: unknown): Settings {
       proxyApiKey,
       timeoutMs: numberInRange(rawServer.timeoutMs, "server.timeoutMs", 1000, 600_000),
       ...(rateLimitRpm === undefined || rateLimitRpm === 0 ? {} : { rateLimitRpm }),
+      ...(trustProxy ? { trustProxy } : {}),
       ...(reasoningEffort === undefined ? {} : { reasoningEffort })
     },
     providers,

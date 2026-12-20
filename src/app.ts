@@ -93,9 +93,12 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 export async function buildApp(store: SettingsStore, options: AppOptions = {}): Promise<FastifyInstance> {
+  // Behind a reverse proxy the socket address is the proxy, not the client, so
+  // only trust X-Forwarded-For when the operator turned that on.
+  const trustProxy = store.get().server.trustProxy === true;
   const app: FastifyInstance = options.tls
-    ? Fastify({ logger: options.logger ?? true, bodyLimit: 10 * 1024 * 1024, https: options.tls }) as unknown as FastifyInstance
-    : Fastify({ logger: options.logger ?? true, bodyLimit: 10 * 1024 * 1024 });
+    ? Fastify({ logger: options.logger ?? true, bodyLimit: 10 * 1024 * 1024, https: options.tls, trustProxy }) as unknown as FastifyInstance
+    : Fastify({ logger: options.logger ?? true, bodyLimit: 10 * 1024 * 1024, trustProxy });
   // Streaming responses should leave the socket immediately, not wait on Nagle.
   app.addHook("onRequest", async (request) => {
     try {
@@ -370,6 +373,9 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
   });
 
   const limiter = new RateLimiter();
+  const limiterPrune = setInterval(() => limiter.prune(), 5 * 60_000);
+  limiterPrune.unref?.();
+  app.addHook("onClose", async () => { clearInterval(limiterPrune); });
   const forward = (endpoint: ProxyEndpoint) => async (request: FastifyRequest, reply: FastifyReply) => {
     if (!authorize(request, reply)) return reply;
     const limitRpm = store.get().server.rateLimitRpm;

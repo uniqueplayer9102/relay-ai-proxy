@@ -828,7 +828,9 @@ async function scanLineRefs(path: string): Promise<LineRef[]> {
         }
         start = newline + 1;
       }
-      carry = buffer.subarray(start);
+      // Copy the tail: the next read reuses `chunk`, so a carry that is only a
+      // view into it would be overwritten before the next concat.
+      carry = Buffer.from(buffer.subarray(start));
     }
     if (carry.length > 0) {
       try {
@@ -851,28 +853,59 @@ async function scanLineRefs(path: string): Promise<LineRef[]> {
   return refs;
 }
 
-/** Put an archived snapshot back in front of the active log after a failed upload. */
+/**
+ * Put an archived snapshot back in front of the active log after a failed
+ * upload. Streams both files into a temporary file and renames it into place,
+ * so neither the snapshot nor the kept log is ever held in memory whole.
+ */
 export function restoreConversations(snapshotPath: string): Promise<void> {
   const path = conversationsFilePath();
   const operation = writeChain.then(async () => {
-    let archived: string;
+    let snapshot: Awaited<ReturnType<typeof open>> | undefined;
     try {
-      archived = await readFile(snapshotPath, "utf8");
+      snapshot = await open(snapshotPath, "r");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
-    let active = "";
+    let active: Awaited<ReturnType<typeof open>> | undefined;
     try {
-      active = await readFile(path, "utf8");
+      active = await open(path, "r");
     } catch (error) {
       // A missing active log is fine; any other error (EBUSY, EPERM, …) must not
       // be treated as empty, or the replace below would delete the kept chats.
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    const combined = archived.endsWith("\n") ? archived + active : `${archived}\n${active}`;
     await mkdir(dirname(path), { recursive: true });
-    await replaceFile(path, combined);
+    const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+    const out = createWriteStream(temporary, { mode: 0o600 });
+    try {
+      let snapshotLast = 10; // newline
+      for await (const chunk of snapshot.createReadStream({ autoClose: false })) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (buffer.length) snapshotLast = buffer[buffer.length - 1];
+        if (!out.write(buffer)) await once(out, "drain");
+      }
+      if (snapshotLast !== 10) {
+        if (!out.write("\n")) await once(out, "drain");
+      }
+      if (active) {
+        for await (const chunk of active.createReadStream({ autoClose: false })) {
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (!out.write(buffer)) await once(out, "drain");
+        }
+      }
+      out.end();
+      await once(out, "finish");
+    } catch (error) {
+      out.destroy();
+      await rm(temporary, { force: true }).catch(() => undefined);
+      throw error;
+    } finally {
+      await snapshot?.close().catch(() => undefined);
+      await active?.close().catch(() => undefined);
+    }
+    await rename(temporary, path);
     cache = undefined;
     await rm(snapshotPath, { force: true }).catch(() => undefined);
   });

@@ -267,6 +267,7 @@
             </div>
             <div class="form-grid two">
               <label class="field"><span>Client rate limit (requests per minute)</span><input id="server-rate-limit" data-server="rateLimitRpm" type="number" min="0" max="100000" step="1" placeholder="0"><small>Per client address across the proxy routes. 0 or blank turns it off.</small></label>
+              <label class="toggle-row"><span>Trust X-Forwarded-For (behind a reverse proxy)</span><span class="switch"><input id="server-trust-proxy" data-server="trustProxy" type="checkbox"><span class="switch-track"></span></span></label>
             </div>
             <div class="form-actions"><button id="export-settings" class="button secondary small" type="button">Download settings</button><span class="fine-print">Keys and tokens are left out of the file.</span></div>
           </section>

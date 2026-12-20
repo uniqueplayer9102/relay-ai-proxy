@@ -416,6 +416,7 @@ function renderServerSettings() {
   $("#server-port").value = settings.server.port;
   $("#server-timeout").value = settings.server.timeoutMs;
   $("#server-rate-limit").value = settings.server.rateLimitRpm || "";
+  $("#server-trust-proxy").checked = settings.server.trustProxy === true;
   $("#server-reasoning").value = settings.server.reasoningEffort || "";
   $("#new-proxy-key").value = "";
   $("#proxy-key-status").textContent = settings.server.hasProxyApiKey ? "A proxy key is currently configured." : "No key is configured; this is only safe on localhost.";
@@ -582,6 +583,7 @@ function collectSettings() {
       port: Number($("#server-port").value),
       timeoutMs: Number($("#server-timeout").value),
       rateLimitRpm: Number($("#server-rate-limit").value) || 0,
+      trustProxy: $("#server-trust-proxy").checked,
       reasoningEffort: $("#server-reasoning").value || null
     },
     providers: {},
