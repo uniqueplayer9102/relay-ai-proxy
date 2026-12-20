@@ -265,6 +265,9 @@
               <label class="field"><span>Upstream timeout per attempt (ms)</span><input id="server-timeout" data-server="timeoutMs" type="number" min="1000" max="600000" step="1000"><small>Each fallback route gets its own timeout.</small></label>
               <label class="field"><span>Default reasoning effort</span><select id="server-reasoning" data-server="reasoningEffort"><option value="">Provider default</option><option value="none">None</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select><small>A request can override this with reasoning_effort.</small></label>
             </div>
+            <div class="form-grid two">
+              <label class="field"><span>Client rate limit (requests per minute)</span><input id="server-rate-limit" data-server="rateLimitRpm" type="number" min="0" max="100000" step="1" placeholder="0"><small>Per client address across the proxy routes. 0 or blank turns it off.</small></label>
+            </div>
             <div class="form-actions"><button id="export-settings" class="button secondary small" type="button">Download settings</button><span class="fine-print">Keys and tokens are left out of the file.</span></div>
           </section>
           <section class="panel settings-panel">

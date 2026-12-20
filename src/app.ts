@@ -18,6 +18,7 @@ import { describeExportError, ExportConfigurationError, exportErrorStatus, Huggi
 import { HubError } from "./hfnode.js";
 import { conversationCount } from "./conversations.js";
 import { applyProviderUpdate, SettingsStore, SettingsValidationError, validateSettings } from "./settings.js";
+import { RateLimiter } from "./rate-limit.js";
 import { checkProxies, healthyKeyCount, importProxyLists, importSocksLists, loadPoolState, mintFromProxies, refreshKeyStatus, savePoolState, withPoolLock, type PoolState } from "./proxy-pool.js";
 import type {
   ProviderHealth,
@@ -368,8 +369,22 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     };
   });
 
+  const limiter = new RateLimiter();
   const forward = (endpoint: ProxyEndpoint) => async (request: FastifyRequest, reply: FastifyReply) => {
     if (!authorize(request, reply)) return reply;
+    const limitRpm = store.get().server.rateLimitRpm;
+    if (limitRpm) {
+      const client = request.ip || "unknown";
+      if (!limiter.allow(client, limitRpm)) {
+        reply.header("retry-after", String(limiter.retryAfterSeconds(client)));
+        reply.header("x-ratelimit-limit", String(limitRpm));
+        return reply.code(429).send(openAiError(
+          `Rate limit reached: ${limitRpm} requests per minute from this address.`,
+          "rate_limit_error",
+          "client_rate_limited"
+        ));
+      }
+    }
     return proxy.forward(endpoint, request, reply);
   };
 

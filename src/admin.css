@@ -418,6 +418,8 @@ input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 
 .status-dot.online{box-shadow:0 0 0 3px rgba(159,240,196,.18)}
 .panel{box-shadow:0 1px 0 rgba(0,0,0,.35)}
 html[data-theme="light"] .panel{box-shadow:0 1px 0 rgba(60,40,110,.06)}
+html[data-theme="light"] .button.ghost{border-color:var(--line-strong);color:var(--text)}
+html[data-theme="light"] .button.ghost:hover{background:var(--raised);border-color:var(--accent)}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 code{border-radius:2px;font-size:12px}
 
@@ -505,7 +507,8 @@ code{border-radius:2px;font-size:12px}
   .summary-item:nth-last-child(-n+2){border-bottom:0}
   .provider-row{grid-template-columns:minmax(0,1fr) 30px 44px 62px;gap:0 8px}
   .provider-row .provider-status-cell{display:none}
-  .topbar-actions .save-state{width:100%}
+  .topbar-actions{min-width:0;max-width:100%}
+  .topbar-actions .save-state{width:100%;min-width:0}
   .export-panel .form-grid.two{grid-template-columns:1fr}
   .catalog-model-row{grid-template-columns:1fr 80px 24px}
   .catalog-model-row .button{display:none}

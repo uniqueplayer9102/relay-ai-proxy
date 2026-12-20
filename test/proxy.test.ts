@@ -1589,6 +1589,16 @@ test("the dashboard and its static assets are available", async () => {
   assert.equal(styles.statusCode, 200);
   assert.match(styles.body, /html\[data-theme="light"\]/);
   assert.match(styles.body, /--mono/);
+  // The small-screen provider fix: only the column header is hidden, never the rows.
+  assert.match(styles.body, /\.row-head\.provider-grid\{display:none\}/);
+  // A bare ".provider-grid{display:none}" (not the .row-head-scoped one) would hide the rows too.
+  assert.equal(/(^|[}\s,])[^{]*\.provider-grid\{display:none\}/.test(styles.body.replace(/\.row-head\.provider-grid/g, "")), false, "rows and header share provider-grid; hiding it hides the whole list on phones");
+  // Legibility floor: no functional text below 11px.
+  const tiny = [...styles.body.matchAll(/font-size:(\d+(?:\.\d+)?)px/g)].map((m) => Number(m[1])).filter((size) => size < 11);
+  assert.deepEqual(tiny, [], `font sizes below 11px: ${tiny.join(", ")}`);
+  // The theme tokens are the committed pastel-plum world.
+  assert.match(styles.body, /--bg:#2a2242/);
+  assert.match(styles.body, /--accent:#e3c9ff/);
   await app.close();
 });
 
@@ -1886,6 +1896,40 @@ test("reasoning.max_tokens sets the Anthropic budget and maps to effort for othe
 
 // ---- hardening + new features -------------------------------------------------------
 
+test("an upstream Retry-After reaches the client and a parked pool answers 429", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () =>
+    new Response("{}", { status: 429, headers: { "retry-after": "120" } }) });
+  // First call parks the only key with a hard cooldown; the pool is then empty for anyone.
+  const first = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(first.statusCode, 429);
+  assert.equal(first.json().error.code, "key_limits_reached");
+  assert.ok(Number(first.headers["retry-after"]) >= 1);
+  const second = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(second.statusCode, 429);
+  assert.ok(Number(second.headers["retry-after"]) >= 1);
+  await app.close();
+});
+
+test("client rate limit returns 429 with retry-after once the per-minute budget is spent", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.server.rateLimitRpm = 2;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () =>
+    new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }] }), { status: 200, headers: { "content-type": "application/json" } }) });
+  const first = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  const second = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  const third = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(first.statusCode, 200);
+  assert.equal(second.statusCode, 200);
+  assert.equal(third.statusCode, 429);
+  assert.equal(third.json().error.code, "client_rate_limited");
+  assert.ok(Number(third.headers["retry-after"]) >= 1);
+  assert.equal(third.headers["x-ratelimit-limit"], "2");
+  await app.close();
+});
+
 test("Retry-After cooldowns are respected on retry; plain 429s are retried", async () => {
   // Hard: 429 with Retry-After parks the only key for the whole request, so no retry loop.
   const hard = configuration();
@@ -1896,7 +1940,8 @@ test("Retry-After cooldowns are respected on retry; plain 429s are retried", asy
     return new Response("{}", { status: 429, headers: { "retry-after": "120" } });
   } });
   const hardResponse = await hardApp.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
-  assert.equal(hardResponse.statusCode, 502);
+  assert.equal(hardResponse.statusCode, 429);
+  assert.ok(Number(hardResponse.headers["retry-after"]) >= 1, "the upstream wait reaches the caller");
   assert.equal(hardCalls, 1);
   const stats = await hardApp.inject({ method: "GET", url: "/admin/stats", headers: authorization });
   assert.equal(stats.json().cooledKeys.unorouter, 1);

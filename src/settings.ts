@@ -322,6 +322,11 @@ export function validateSettings(input: unknown): Settings {
     huggingFace = parseHuggingFaceConfig(root.huggingFace);
   }
 
+  let rateLimitRpm: number | undefined;
+  if (rawServer.rateLimitRpm !== undefined && rawServer.rateLimitRpm !== null && rawServer.rateLimitRpm !== "") {
+    rateLimitRpm = numberInRange(rawServer.rateLimitRpm, "server.rateLimitRpm", 0, 100_000);
+  }
+
   let reasoningEffort: ReasoningEffort | undefined;
   if (rawServer.reasoningEffort !== undefined && rawServer.reasoningEffort !== null && rawServer.reasoningEffort !== "") {
     if (typeof rawServer.reasoningEffort !== "string" || !REASONING_EFFORTS.includes(rawServer.reasoningEffort as ReasoningEffort)) {
@@ -336,6 +341,7 @@ export function validateSettings(input: unknown): Settings {
       port: numberInRange(rawServer.port, "server.port", 1, 65535),
       proxyApiKey,
       timeoutMs: numberInRange(rawServer.timeoutMs, "server.timeoutMs", 1000, 600_000),
+      ...(rateLimitRpm === undefined || rateLimitRpm === 0 ? {} : { rateLimitRpm }),
       ...(reasoningEffort === undefined ? {} : { reasoningEffort })
     },
     providers,

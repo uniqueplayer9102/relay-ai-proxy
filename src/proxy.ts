@@ -126,6 +126,8 @@ interface ForwardContext {
 interface RouteOutcome {
   clientError?: ClientError;
   limitReached?: boolean;
+  /** Seconds the caller should wait, taken from an upstream Retry-After. */
+  retryAfterSeconds?: number;
   reply?: FastifyReply;
   aborted?: boolean;
   /** Every usable key on this route was tried (and failed) in this round. */
@@ -133,7 +135,7 @@ interface RouteOutcome {
 }
 
 type AttemptResult =
-  | { kind: "retry"; clientError?: ClientError }
+  | { kind: "retry"; clientError?: ClientError; retryAfterSeconds?: number }
   | { kind: "handoff"; reply: FastifyReply }
   | { kind: "aborted" };
 
@@ -268,6 +270,7 @@ export class ProxyService {
     const rejectedKeys = new Map<RouteSettings, Set<number>>();
     let lastClientError: ClientError | undefined;
     let limitReached = false;
+    let retryAfterSeconds: number | undefined;
 
     for (let round = 0; round < MAX_REQUEST_ATTEMPTS; round += 1) {
       for (const route of candidates) {
@@ -275,6 +278,11 @@ export class ProxyService {
         if (outcome.aborted) return undefined;
         if (outcome.reply) return outcome.reply;
         if (outcome.limitReached) limitReached = true;
+        if (outcome.retryAfterSeconds !== undefined) {
+          retryAfterSeconds = retryAfterSeconds === undefined
+            ? outcome.retryAfterSeconds
+            : Math.min(retryAfterSeconds, outcome.retryAfterSeconds);
+        }
         if (outcome.clientError) {
           // A non-retryable upstream error is returned after every key on this route has been tried.
           lastClientError = outcome.clientError;
@@ -296,8 +304,11 @@ export class ProxyService {
       reply.header("x-ai-proxy-provider", lastClientError.provider);
       return reply.send(lastClientError.body);
     }
-    if (limitReached) {
+    // A pool parked by an upstream Retry-After is rate limited for the caller too,
+    // not a generic upstream failure: report 429 with the wait time.
+    if (limitReached || (retryAfterSeconds !== undefined && !lastClientError)) {
       completeAudit("key_limits", 429);
+      if (retryAfterSeconds !== undefined) reply.header("retry-after", String(retryAfterSeconds));
       return reply.code(429).send(openAiError(
         "All API keys for this model reached their rate limits.",
         "rate_limit_error",
@@ -348,6 +359,7 @@ export class ProxyService {
     const attemptedKeys = new Set(rejectedKeys.get(route));
     let limitReached = false;
     let clientError: ClientError | undefined;
+    let retryAfterSeconds: number | undefined;
 
     while (true) {
       const remainingKeys = keys.filter((entry) => !attemptedKeys.has(entry.index));
@@ -365,14 +377,30 @@ export class ProxyService {
       // Re-picks in the same request never touch a key parked by a server-requested
       // cooldown (Retry-After or 402 quota); a soft cooldown may be retried after backoff.
       const pool = usableKeys.filter((entry) => !this.leases.isHardCooled(route.provider, entry.key));
-      if (!pool.length) break;
+      if (!pool.length) {
+        // Every usable key is parked by a server-requested wait: the caller is
+        // rate limited too, and should be told how long the wait is.
+        limitReached = true;
+        if (retryAfterSeconds === undefined) {
+          const waits = usableKeys
+            .filter((entry) => this.leases.isHardCooled(route.provider, entry.key))
+            .map((entry) => Math.ceil(this.leases.remainingCooldown(route.provider, entry.key) / 1000));
+          if (waits.length) retryAfterSeconds = Math.max(1, Math.min(...waits));
+        }
+        break;
+      }
 
       const result = await this.runAttempt(ctx, route, providerConfig, pool, attemptedKeys, rejectedKeys);
       if (result.kind === "aborted") return { aborted: true };
       if (result.kind === "handoff") return { reply: result.reply, limitReached };
       if (result.clientError) clientError = result.clientError;
+      if (result.retryAfterSeconds !== undefined) {
+        retryAfterSeconds = retryAfterSeconds === undefined
+          ? result.retryAfterSeconds
+          : Math.min(retryAfterSeconds, result.retryAfterSeconds);
+      }
     }
-    return { clientError, limitReached };
+    return { clientError, limitReached, retryAfterSeconds };
   }
 
   /** One upstream request attempt on one leased key, including its stream/response handoff. */
@@ -522,6 +550,7 @@ export class ProxyService {
         // Any upstream failure releases this key and tries the next one.
         return {
           kind: "retry",
+          ...(retryAfter !== undefined ? { retryAfterSeconds: Math.ceil(retryAfter / 1000) } : {}),
           ...(!retryableStatus(upstream.status) ? {
             clientError: {
               status: upstream.status,
