@@ -1166,6 +1166,43 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     return result;
   });
 
+  // Playground: run one chat completion through the normal proxy path and
+  // report which provider/key answered and how long it took.
+  app.post("/admin/playground/chat", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    if (!record(request.body)) return reply.code(400).send({ error: { message: "A JSON body is required.", type: "invalid_request_error" } });
+    const body = request.body as Record<string, unknown>;
+    const model = typeof body.model === "string" ? body.model.trim() : "";
+    const prompt = typeof body.prompt === "string" ? body.prompt : "";
+    if (!model) return reply.code(400).send({ error: { message: "A model is required.", type: "invalid_request_error" } });
+    if (!prompt.trim()) return reply.code(400).send({ error: { message: "A prompt is required.", type: "invalid_request_error" } });
+    const settings = store.get();
+    const messages: Array<{ role: string; content: string }> = [];
+    if (typeof body.system === "string" && body.system.trim()) messages.push({ role: "system", content: body.system });
+    messages.push({ role: "user", content: prompt });
+    const before = Date.now();
+    const result = await app.inject({
+      method: "POST", url: "/v1/chat/completions",
+      headers: { authorization: request.headers.authorization || "" },
+      payload: { model, messages, stream: false }
+    });
+    let parsed: unknown = {};
+    try { parsed = JSON.parse(result.body); } catch { parsed = { raw: result.body }; }
+    const decoded = parsed as { error?: { message?: string }; choices?: Array<{ message?: { content?: string } }> };
+    return {
+      ok: result.statusCode >= 200 && result.statusCode < 300,
+      status: result.statusCode,
+      model,
+      durationMs: Date.now() - before,
+      provider: result.headers["x-ai-proxy-provider"] || null,
+      upstreamModel: result.headers["x-ai-proxy-model"] || null,
+      cached: result.headers["x-ai-proxy-cache"] === "hit",
+      reply: result.statusCode >= 200 && result.statusCode < 300 ? decoded.choices?.[0]?.message?.content ?? "" : null,
+      error: result.statusCode >= 200 && result.statusCode < 300 ? null : decoded.error?.message || "Request failed.",
+      configuredModels: Object.keys(settings.models)
+    };
+  });
+
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof SettingsValidationError) {
       return reply.code(error.statusCode).send({ error: { message: error.message, type: "validation_error" } });

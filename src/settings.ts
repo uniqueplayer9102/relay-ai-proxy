@@ -73,6 +73,40 @@ function parseLimits(value: unknown, name: string): KeyLimits | undefined {
   return Object.keys(limits).length ? limits : undefined;
 }
 
+function parsePrice(value: unknown, name: string): import("./pricing.js").TokenPrice {
+  const price = object(value, name);
+  const read = (field: string): number | undefined => {
+    const raw = (price as Record<string, unknown>)[field];
+    if (raw === undefined || raw === null || raw === "") return undefined;
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+      throw new SettingsValidationError(`${name}.${field} must be a non-negative number.`);
+    }
+    return raw;
+  };
+  const input = read("input");
+  const output = read("output");
+  const cachedInput = read("cachedInput");
+  return {
+    ...(input !== undefined ? { input } : {}),
+    ...(output !== undefined ? { output } : {}),
+    ...(cachedInput !== undefined ? { cachedInput } : {})
+  };
+}
+
+function parsePricing(value: unknown, name: string): import("./pricing.js").PriceTable {
+  const table = object(value, name);
+  const result: import("./pricing.js").PriceTable = {};
+  if (table.models !== undefined) {
+    const models = object(table.models, `${name}.models`);
+    result.models = Object.fromEntries(Object.entries(models).map(([key, entry]) => [key, parsePrice(entry, `${name}.models.${key}`)]));
+  }
+  if (table.providers !== undefined) {
+    const providers = object(table.providers, `${name}.providers`);
+    result.providers = Object.fromEntries(Object.entries(providers).map(([key, entry]) => [key, parsePrice(entry, `${name}.providers.${key}`)]));
+  }
+  return result;
+}
+
 function numberInRange(value: unknown, name: string, min: number, max: number): number {
   if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
     throw new SettingsValidationError(`${name} must be an integer between ${min} and ${max}.`);
@@ -322,9 +356,19 @@ export function validateSettings(input: unknown): Settings {
     huggingFace = parseHuggingFaceConfig(root.huggingFace);
   }
 
+  let pricing: import("./pricing.js").PriceTable | undefined;
+  if (rawServer.pricing !== undefined && rawServer.pricing !== null && rawServer.pricing !== "") {
+    pricing = parsePricing(rawServer.pricing, "server.pricing");
+  }
+
   let trustProxy: boolean | undefined;
   if (rawServer.trustProxy !== undefined && rawServer.trustProxy !== null && rawServer.trustProxy !== "") {
     trustProxy = boolean(rawServer.trustProxy, "server.trustProxy");
+  }
+
+  let answerCacheTtlSec: number | undefined;
+  if (rawServer.answerCacheTtlSec !== undefined && rawServer.answerCacheTtlSec !== null && rawServer.answerCacheTtlSec !== "") {
+    answerCacheTtlSec = numberInRange(rawServer.answerCacheTtlSec, "server.answerCacheTtlSec", 0, 86_400);
   }
 
   let rateLimitRpm: number | undefined;
@@ -348,6 +392,8 @@ export function validateSettings(input: unknown): Settings {
       timeoutMs: numberInRange(rawServer.timeoutMs, "server.timeoutMs", 1000, 600_000),
       ...(rateLimitRpm === undefined || rateLimitRpm === 0 ? {} : { rateLimitRpm }),
       ...(trustProxy ? { trustProxy } : {}),
+      ...(answerCacheTtlSec === undefined || answerCacheTtlSec === 0 ? {} : { answerCacheTtlSec }),
+      ...(pricing ? { pricing } : {}),
       ...(reasoningEffort === undefined ? {} : { reasoningEffort })
     },
     providers,

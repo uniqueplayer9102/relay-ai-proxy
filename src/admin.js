@@ -11,6 +11,7 @@ const providerLabels = {
 };
 const viewMeta = {
   overview: ["Overview", "Totals, keys, usage and recent traffic."],
+  playground: ["Playground", "Send a prompt through the proxy and see which provider answered."],
   providers: ["Providers", "Upstream services, keys and limits."],
   models: ["Models", "Public names and fallback routes."],
   errors: ["Logs", "Recent upstream and server failures."],
@@ -149,6 +150,50 @@ async function loadSettings() {
   } catch (error) {
     sessionStorage.removeItem("relay_proxy_key");
     showLogin(error.status === 401 ? "That proxy key was not accepted." : error.message);
+  }
+}
+
+function renderPlaygroundModels() {
+  const select = $("#playground-model");
+  if (!select || !settings) return;
+  const names = Object.keys(settings.models || {});
+  const current = select.value;
+  select.innerHTML = names.length
+    ? names.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join("")
+    : `<option value="">No models configured</option>`;
+  if (current && names.includes(current)) select.value = current;
+}
+
+async function sendPlayground() {
+  if (!settings) return;
+  const button = $("#playground-send");
+  const output = $("#playground-result");
+  const state = $("#playground-state");
+  const model = $("#playground-model").value;
+  const prompt = $("#playground-prompt").value;
+  if (!model) { output.textContent = "Pick a model first."; return; }
+  if (!prompt.trim()) { output.textContent = "Write a prompt first."; return; }
+  button.disabled = true;
+  state.textContent = "Sending…";
+  output.className = "export-status";
+  output.textContent = "Waiting for the upstream reply…";
+  try {
+    const result = await api("/admin/playground/chat", {
+      method: "POST",
+      body: JSON.stringify({ model, prompt, system: $("#playground-system").value })
+    });
+    output.className = `export-status ${result.ok ? "success" : "error"}`;
+    const meta = result.ok
+      ? `${result.provider || "?"}${result.upstreamModel ? ` · ${result.upstreamModel}` : ""} · ${result.durationMs} ms${result.cached ? " · cached" : ""}`
+      : `HTTP ${result.status} · ${result.error || "request failed"}`;
+    output.textContent = result.ok ? `${meta}\n\n${result.reply || ""}` : meta;
+    state.textContent = "";
+  } catch (error) {
+    output.className = "export-status error";
+    output.textContent = error instanceof Error ? error.message : String(error);
+    state.textContent = "";
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -417,6 +462,7 @@ function renderServerSettings() {
   $("#server-timeout").value = settings.server.timeoutMs;
   $("#server-rate-limit").value = settings.server.rateLimitRpm || "";
   $("#server-trust-proxy").checked = settings.server.trustProxy === true;
+  $("#server-answer-cache").value = settings.server.answerCacheTtlSec || "";
   $("#server-reasoning").value = settings.server.reasoningEffort || "";
   $("#new-proxy-key").value = "";
   $("#proxy-key-status").textContent = settings.server.hasProxyApiKey ? "A proxy key is currently configured." : "No key is configured; this is only safe on localhost.";
@@ -584,6 +630,7 @@ function collectSettings() {
       timeoutMs: Number($("#server-timeout").value),
       rateLimitRpm: Number($("#server-rate-limit").value) || 0,
       trustProxy: $("#server-trust-proxy").checked,
+      answerCacheTtlSec: Number($("#server-answer-cache").value) || 0,
       reasoningEffort: $("#server-reasoning").value || null
     },
     providers: {},
@@ -719,11 +766,16 @@ function chatBodyHtml(conversation) {
   return `${rows}${out || '<div class="data-empty">No reply captured.</div>'}`;
 }
 
+function costLabel(conversation) {
+  if (typeof conversation.costUsd !== "number") return "—";
+  return `$${conversation.costUsd < 0.01 ? conversation.costUsd.toFixed(4) : conversation.costUsd.toFixed(2)}`;
+}
+
 function chatSummaryHtml(conversation) {
   const when = new Date(conversation.at).toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
   const status = Number(conversation.status) || 0;
   const cls = status >= 500 || !status ? "bad" : status >= 400 ? "warn" : "ok";
-  return `<details class="chat-item" data-chat-id="${escapeHtml(conversation.id)}"><summary><strong title="${escapeHtml(conversation.preview || "")}">${escapeHtml(conversation.model)}</strong><span class="chat-provider">${escapeHtml(conversation.provider)}</span><span class="chat-time">${escapeHtml(when)}</span><span class="chat-stream">${conversation.stream ? "stream" : "sync"}</span><span class="num chat-status status-code ${cls}">${status || "ERR"}</span><span class="num chat-ms">${escapeHtml(conversation.durationMs)}</span><span class="num chat-msgs">${escapeHtml(conversation.messageCount || 0)}</span></summary><div class="chat-body" data-chat-body>Loading…</div></details>`;
+  return `<details class="chat-item" data-chat-id="${escapeHtml(conversation.id)}"><summary><strong title="${escapeHtml(conversation.preview || "")}">${escapeHtml(conversation.model)}</strong><span class="chat-provider">${escapeHtml(conversation.provider)}</span><span class="chat-time">${escapeHtml(when)}</span><span class="chat-stream">${conversation.stream ? "stream" : "sync"}</span><span class="num chat-status status-code ${cls}">${status || "ERR"}</span><span class="num chat-ms">${escapeHtml(conversation.durationMs)}</span><span class="num chat-msgs">${escapeHtml(conversation.messageCount || 0)}</span><span class="num chat-cost">${escapeHtml(costLabel(conversation))}</span></summary><div class="chat-body" data-chat-body>Loading…</div></details>`;
 }
 
 async function loadChatBody(details) {
@@ -756,7 +808,12 @@ async function loadChats() {
     const data = await api(`/admin/conversations?limit=${CHAT_PAGE_SIZE}&offset=0`);
     chatsOffset = data.count;
     chatsTotal = data.total;
-    if (summary) summary.textContent = `${data.total} saved conversation${data.total === 1 ? "" : "s"} · ${data.file}`;
+    if (summary) {
+      const costs = data.conversations.map(c => c.costUsd).filter(c => typeof c === "number");
+      const total = costs.reduce((sum, c) => sum + c, 0);
+      const costText = costs.length ? ` · est. $${total < 0.01 ? total.toFixed(4) : total.toFixed(2)} on this page` : "";
+      summary.textContent = `${data.total} saved conversation${data.total === 1 ? "" : "s"}${costText} · ${data.file}`;
+    }
     list.innerHTML = data.conversations.length ? data.conversations.map(chatSummaryHtml).join("") : `<div class="data-empty">No conversations saved yet.</div>`;
   } catch (error) {
     list.innerHTML = `<div class="data-empty">Could not load conversations: ${escapeHtml(error.message)}</div>`;
@@ -788,6 +845,7 @@ $("#chats-list").addEventListener("toggle", event => {
 }, true);
 $("#load-more-chats")?.addEventListener("click", loadMoreChats);
 
+$("#playground-send")?.addEventListener("click", () => { void sendPlayground(); });
 $("#refresh-chats")?.addEventListener("click", loadChats);
 $("#clear-chats")?.addEventListener("click", async () => {
   if (!confirm("Clear all saved conversations? This cannot be undone.")) return;
@@ -1022,6 +1080,7 @@ function showView(name) {
   if (name === "audit") void loadAudit();
   if (name === "proxies") void loadProxies();
   if (name === "chats") { void loadChats(); void loadHfExport(); }
+  if (name === "playground") renderPlaygroundModels();
   $$(".view").forEach(view => { view.hidden = view.id !== `view-${name}`; });
   $$(".nav-item").forEach(button => button.classList.toggle("active", button.dataset.viewTarget === name));
   const [title, description] = viewMeta[name];

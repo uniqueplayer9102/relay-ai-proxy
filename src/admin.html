@@ -30,6 +30,10 @@
           <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2" width="5" height="5"/><rect x="9" y="2" width="5" height="5"/><rect x="2" y="9" width="5" height="5"/><rect x="9" y="9" width="5" height="5"/></svg>
           <span>Overview</span>
         </button>
+        <button class="nav-item" data-view-target="playground">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13V3l9 5z"/></svg>
+          <span>Playground</span>
+        </button>
         <button class="nav-item" data-view-target="errors">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h8"/></svg>
           <span>Logs</span>
@@ -180,6 +184,24 @@
           <div id="models-list" class="models-list"></div>
         </section>
 
+        <section id="view-playground" class="view" hidden>
+          <div class="view-head">
+            <div><h2>Playground</h2><p>Send one prompt through the proxy and see which provider and key answered.</p></div>
+          </div>
+          <section class="panel">
+            <div class="form-grid two">
+              <label class="field"><span>Model</span><select id="playground-model"></select><small>Public model names from your routes.</small></label>
+              <label class="field"><span>System prompt · optional</span><input id="playground-system" placeholder="You are a helpful assistant." autocomplete="off"></label>
+            </div>
+            <label class="field"><span>Prompt</span><textarea id="playground-prompt" rows="4" placeholder="Ask something…" spellcheck="false"></textarea></label>
+            <div class="form-actions">
+              <button id="playground-send" class="button primary small" type="button">Send</button>
+              <span id="playground-state" class="fine-print"></span>
+            </div>
+            <div id="playground-result" class="export-status" role="status" aria-live="polite">Pick a model, write a prompt, then Send.</div>
+          </section>
+        </section>
+
         <section id="view-errors" class="view" hidden>
           <div class="view-head">
             <div><h2>Logs</h2><p>Recent upstream and server failures, newest first. Saved keys are never written here.</p></div>
@@ -247,7 +269,7 @@
 
           <p id="chats-summary" class="summary-line"></p>
           <div class="panel panel-flush">
-            <div class="row-head chat-grid"><span>Model</span><span>Provider</span><span>Time</span><span>Stream</span><span class="num">Status</span><span class="num">ms</span><span class="num">Msgs</span></div>
+            <div class="row-head chat-grid"><span>Model</span><span>Provider</span><span>Time</span><span>Stream</span><span class="num">Status</span><span class="num">ms</span><span class="num">Msgs</span><span class="num">Cost</span></div>
             <div id="chats-list" class="data-rows"></div>
           </div>
         </section>
@@ -268,6 +290,7 @@
             <div class="form-grid two">
               <label class="field"><span>Client rate limit (requests per minute)</span><input id="server-rate-limit" data-server="rateLimitRpm" type="number" min="0" max="100000" step="1" placeholder="0"><small>Per client address across the proxy routes. 0 or blank turns it off.</small></label>
               <label class="toggle-row"><span>Trust X-Forwarded-For (behind a reverse proxy)</span><span class="switch"><input id="server-trust-proxy" data-server="trustProxy" type="checkbox"><span class="switch-track"></span></span></label>
+              <label class="field"><span>Answer cache TTL (seconds)</span><input id="server-answer-cache" data-server="answerCacheTtlSec" type="number" min="0" max="86400" step="1" placeholder="0"><small>Replays the stored reply for an identical non-streaming request for this long. 0 turns it off.</small></label>
             </div>
             <div class="form-actions"><button id="export-settings" class="button secondary small" type="button">Download settings</button><span class="fine-print">Keys and tokens are left out of the file.</span></div>
           </section>

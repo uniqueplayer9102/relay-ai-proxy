@@ -34,6 +34,10 @@ export interface ConversationRecord {
   /** Present on delta records: messages = prefix(messagesBase) + stored suffix. */
   messagesBase?: MessagesBase;
   response?: ConversationResponse;
+  /** Token counts from the upstream usage block, for cost estimates. */
+  tokens?: { prompt?: number; completion?: number; total?: number; cached?: number };
+  /** Estimated USD for this conversation at list prices (display only). */
+  costUsd?: number;
 }
 
 /** List rows stay small: no messages or response bodies. */
@@ -49,6 +53,9 @@ export interface ConversationSummary {
   durationMs: number;
   messageCount: number;
   preview: string;
+  /** Estimated USD for this conversation; only present on records that carry a price. */
+  costUsd?: number;
+  tokens?: number;
 }
 
 export interface ConversationPage {
@@ -384,6 +391,8 @@ function indexBuffer(buffer: Buffer, baseOffset: number): { entries: IndexEntry[
 
 let cache: ConversationCache | undefined;
 let writeChain: Promise<void> = Promise.resolve();
+/** Appends still deciding whether they rotate, before they queue on writeChain. */
+const pendingAppends = new Set<Promise<void>>();
 
 /**
  * Hook used by the roll-up before a size rotation would overwrite the previous
@@ -441,7 +450,9 @@ function summarize(record: ConversationRecord, messages: unknown = record.messag
     status: record.status,
     durationMs: record.durationMs,
     messageCount,
-    preview: previewOf(record, messages)
+    preview: previewOf(record, messages),
+    ...(record.costUsd !== undefined ? { costUsd: record.costUsd } : {}),
+    ...(record.tokens?.total !== undefined ? { tokens: record.tokens.total } : {})
   };
 }
 
@@ -635,8 +646,9 @@ export function recordConversation(record: ConversationRecord): Promise<void> {
   if (!hook) return append();
   // Decide outside the write chain: if this append would rotate the active log,
   // let the roll-up archive first. Archiving queues on writeChain, so it must
-  // never run from inside a queued write.
-  return stat(path)
+  // never run from inside a queued write. Tracked in pendingAppends so a flush
+  // waits for appends that have not reached the chain yet.
+  const operation = stat(path)
     .then((info) => {
       // Estimate with the full record; a delta is only ever smaller, so this is conservative.
       const estimate = Buffer.byteLength(JSON.stringify(recordToStore)) + 1;
@@ -648,6 +660,9 @@ export function recordConversation(record: ConversationRecord): Promise<void> {
       // If archiving failed, do not rotate this time; the file grows past the cap instead.
       return append(!archived);
     });
+  pendingAppends.add(operation);
+  void operation.finally(() => { pendingAppends.delete(operation); }).catch(() => undefined);
+  return operation;
 }
 
 /** Newest first, with a small offset page. */
@@ -670,6 +685,11 @@ export async function getConversation(id: string): Promise<ConversationRecord | 
 }
 
 export async function flushConversationWrites(): Promise<void> {
+  // Wait for appends still deciding on rotation, then for the chain they joined.
+  while (pendingAppends.size) {
+    await Promise.allSettled([...pendingAppends]);
+    await writeChain;
+  }
   await writeChain;
 }
 

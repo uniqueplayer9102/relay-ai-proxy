@@ -1958,6 +1958,75 @@ test("X-Forwarded-For is trusted only from a loopback proxy, never from a public
   await app.close();
 });
 
+test("answer cache replays an identical request and reports a hit", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.server.answerCacheTtlSec = 60;
+  let calls = 0;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+    calls += 1;
+    return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "cached-answer" } }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }), { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const first = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  const second = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(first.statusCode, 200);
+  assert.equal(first.headers["x-ai-proxy-cache"], "miss");
+  assert.equal(second.statusCode, 200);
+  assert.equal(second.headers["x-ai-proxy-cache"], "hit");
+  assert.equal(second.body, first.body);
+  assert.equal(calls, 1, "the second identical request must not reach the upstream");
+  await app.close();
+});
+
+test("answer cache is off by default and ignores streaming requests", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  let calls = 0;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+    calls += 1;
+    return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "x" } }] }), { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(calls, 2, "no TTL means every request goes upstream");
+  await app.close();
+});
+
+test("per-chat cost is estimated from the usage block and stored on the conversation", async () => {
+  const settings = configuration();
+  settings.models.demo = [{ provider: "unorouter", model: "glm-5.3-flash", enabled: true }];
+  settings.server.pricing = { models: { demo: { input: 1, output: 2 } } };
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () =>
+    new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "hi" } }], usage: { prompt_tokens: 1000, completion_tokens: 500, total_tokens: 1500 } }), { status: 200, headers: { "content-type": "application/json" } }) });
+  const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(response.statusCode, 200);
+  await flushConversationWrites();
+  const page = await listConversations(5, 0);
+  const row = page.conversations.find((c) => c.model === "demo");
+  assert.ok(row, "the conversation was saved");
+  assert.equal(row!.tokens, 1500);
+  // 1000 prompt tokens at $1/1M + 500 completion tokens at $2/1M = $0.002
+  assert.ok(Math.abs((row!.costUsd ?? -1) - 0.002) < 1e-9, `expected $0.002, got ${row!.costUsd}`);
+  await app.close();
+});
+
+test("the playground runs a prompt through the proxy and reports provider and timing", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () =>
+    new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "echo reply" } }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } }), { status: 200, headers: { "content-type": "application/json" } }) });
+  const response = await app.inject({ method: "POST", url: "/admin/playground/chat", headers: authorization, payload: { model: "demo", prompt: "hello" } });
+  assert.equal(response.statusCode, 200);
+  const body = response.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.provider, "unorouter");
+  assert.equal(body.reply, "echo reply");
+  assert.equal(typeof body.durationMs, "number");
+  const missing = await app.inject({ method: "POST", url: "/admin/playground/chat", headers: authorization, payload: { model: "demo", prompt: "" } });
+  assert.equal(missing.statusCode, 400);
+  await app.close();
+});
+
 test("Retry-After cooldowns are respected on retry; plain 429s are retried", async () => {
   // Hard: 429 with Retry-After parks the only key for the whole request, so no retry loop.
   const hard = configuration();

@@ -36,6 +36,8 @@ export interface AuditEntry {
   keyIndex?: number;
   rounds?: number;
   tokens?: AuditTokens;
+  /** Estimated USD for this request at list prices. */
+  costUsd?: number;
   attempts?: AuditAttempt[];
   error?: string;
 }

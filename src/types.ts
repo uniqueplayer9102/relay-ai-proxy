@@ -99,6 +99,10 @@ export interface ServerSettings {
   rateLimitRpm?: number;
   /** Trust X-Forwarded-For from a local reverse proxy when deriving the client address. */
   trustProxy?: boolean;
+  /** Seconds an identical non-streaming answer is replayed from cache. 0 disables the cache. */
+  answerCacheTtlSec?: number;
+  /** Estimated list prices used by the per-chat cost display. */
+  pricing?: import("./pricing.js").PriceTable;
   /** Default reasoning effort when a request does not set its own. */
   reasoningEffort?: ReasoningEffort;
 }

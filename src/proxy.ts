@@ -8,7 +8,9 @@ import { createResponsesStreamTransform, fromResponsesResponse, toResponsesReque
 import { applyOpenAiChatReasoning, applyResponsesReasoning, ReasoningError, resolveReasoning, responseReasoningOptions, stripResponseReasoningOptions, type ReasoningOverride } from "./reasoning.js";
 import { enabledKeyEntries, isKeyAuthFailure, maskSecrets, providerBaseUrl, providerHeaders, retryableStatus, routeAvailable, routeSupportsEndpoint, upstreamErrorMessage } from "./providers.js";
 import { recordCacheTokens, recordContinuation, recordKeyFailover, recordRequest, recordStream, recordUpstreamAttempt, recordUpstreamError } from "./stats.js";
-import { extractFromCompletion, extractFromResponseText, recordConversation, SseAccumulator, type ConversationResponse } from "./conversations.js";
+import { extractFromCompletion, extractFromResponseText, recordConversation, SseAccumulator, type ConversationRecord, type ConversationResponse } from "./conversations.js";
+import { AnswerCache } from "./answer-cache.js";
+import { estimateCost } from "./pricing.js";
 import { KeyUsageTracker, resolveKeyLimits } from "./key-usage.js";
 import type { SettingsStore } from "./settings.js";
 import type { ProviderSettings, RouteSettings, Settings } from "./types.js";
@@ -118,9 +120,12 @@ interface ForwardContext {
   requestBody: Record<string, unknown>;
   streamingRequest: boolean;
   failures: AttemptFailure[];
-  saveConversation: (provider: string, upstreamModel: string, status: number, response?: ConversationResponse) => void;
+  saveConversation: (provider: string, upstreamModel: string, status: number, response?: ConversationResponse, cost?: { tokens?: ConversationRecord["tokens"]; costUsd?: number }) => void;
   audit: AuditEntry;
   completeAudit: (outcome: AuditOutcome, status: number) => void;
+  /** Set on cacheable (non-streaming, TTL > 0) requests. */
+  cacheKey?: string;
+  cacheTtlMs?: number;
 }
 
 interface RouteOutcome {
@@ -147,6 +152,8 @@ export class ProxyService {
   private readonly activeRequests = new Set<AbortController>();
   private secretsRevision = -1;
   private secretsCache: string[] = [];
+  /** Replays an identical non-streaming request while its TTL lasts. */
+  readonly answers = new AnswerCache();
 
   constructor(
     private readonly store: SettingsStore,
@@ -213,6 +220,27 @@ export class ProxyService {
       completeAudit("client_error", 404);
       return reply.code(404).send(openAiError(`Unknown model: ${publicModel}`, "invalid_request_error", "model_not_found"));
     }
+    // An identical non-streaming request can be answered from the last response.
+    const cacheTtlMs = (settings.server.answerCacheTtlSec ?? 0) * 1000;
+    const cacheKey = cacheTtlMs > 0 && !streamingRequest && endpoint !== "embeddings"
+      ? AnswerCache.key(endpoint, publicModel, requestBodyRecord)
+      : undefined;
+    if (cacheKey) {
+      const cached = this.answers.get(cacheKey);
+      if (cached) {
+        audit.provider = cached.provider;
+        audit.upstreamModel = cached.model;
+        if (cached.keyIndex !== undefined) audit.keyIndex = cached.keyIndex;
+        if (cached.tokens !== undefined) audit.tokens = { total: cached.tokens };
+        completeAudit("success", cached.status);
+        reply.header("x-ai-proxy-cache", "hit");
+        reply.header("x-ai-proxy-provider", cached.provider);
+        reply.header("x-ai-proxy-model", cached.model);
+        reply.header("content-type", cached.contentType);
+        return reply.code(cached.status).send(cached.body);
+      }
+      reply.header("x-ai-proxy-cache", "miss");
+    }
     let reasoning: ReasoningOverride | undefined;
     let includeReasoning = true;
     try {
@@ -228,7 +256,7 @@ export class ProxyService {
     recordRequest(endpoint, publicModel);
     const conversationId = `c_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
     const conversationMessages = requestBodyRecord.messages ?? requestBodyRecord.input ?? null;
-    const saveConversation = (provider: string, upstreamModel: string, status: number, response?: ConversationResponse) => {
+    const saveConversation = (provider: string, upstreamModel: string, status: number, response?: ConversationResponse, cost?: { tokens?: ConversationRecord["tokens"]; costUsd?: number }) => {
       void recordConversation({
         id: conversationId,
         at: new Date().toISOString(),
@@ -240,7 +268,9 @@ export class ProxyService {
         status,
         durationMs: elapsed(startedAt),
         messages: conversationMessages,
-        response
+        response,
+        ...(cost?.tokens ? { tokens: cost.tokens } : {}),
+        ...(cost?.costUsd !== undefined ? { costUsd: cost.costUsd } : {})
       });
     };
     const candidates = routes.filter((route) => routeAvailable(settings, route) && routeSupportsEndpoint(settings, route, endpoint));
@@ -262,7 +292,8 @@ export class ProxyService {
       failures: [],
       saveConversation,
       audit,
-      completeAudit
+      completeAudit,
+      ...(cacheKey && cacheTtlMs ? { cacheKey, cacheTtlMs } : {})
     };
 
     // Authentication/model errors may use another key or route, but repeating
@@ -598,10 +629,12 @@ export class ProxyService {
         }
         const translated = fromAnthropicResponse(isBody(parsed) ? parsed : {}, publicModel, ctx.includeReasoning);
         const extracted = extractFromCompletion(translated);
+        const translatedBody = JSON.stringify(translated);
+        this.rememberAnswer(ctx, route, lease, translatedBody, 200, "application/json; charset=utf-8");
         this.recordUsage(ctx, route, lease, extracted, extracted.usage, tokenEstimate(ctx.requestBody) + tokenEstimate(extracted.content), 200, "success");
         reply.code(200);
         reply.header("content-type", "application/json; charset=utf-8");
-        return { kind: "handoff", reply: reply.send(JSON.stringify(translated)) };
+        return { kind: "handoff", reply: reply.send(translatedBody) };
       }
 
       if (translateResponses) {
@@ -628,10 +661,12 @@ export class ProxyService {
         }
         const translated = fromResponsesResponse(isBody(parsed) ? parsed : {}, publicModel, ctx.includeReasoning);
         const extracted = extractFromCompletion(translated);
+        const translatedBody = JSON.stringify(translated);
+        this.rememberAnswer(ctx, route, lease, translatedBody, 200, "application/json; charset=utf-8");
         this.recordUsage(ctx, route, lease, extracted, extracted.usage, tokenEstimate(ctx.requestBody) + tokenEstimate(extracted.content), 200, "success");
         reply.code(200);
         reply.header("content-type", "application/json; charset=utf-8");
-        return { kind: "handoff", reply: reply.send(JSON.stringify(translated)) };
+        return { kind: "handoff", reply: reply.send(translatedBody) };
       }
 
       reply.code(upstream.status);
@@ -647,6 +682,7 @@ export class ProxyService {
 
       const rawBody = await upstream.text();
       const extracted = extractFromResponseText(rawBody);
+      this.rememberAnswer(ctx, route, lease, rawBody, upstream.status, "application/json");
       this.recordUsage(ctx, route, lease, extracted, extracted.usage, tokenEstimate(ctx.requestBody) + tokenEstimate(extracted.content), upstream.status, "success");
       return { kind: "handoff", reply: reply.send(rawBody) };
     } catch (error) {
@@ -726,6 +762,27 @@ export class ProxyService {
     });
   }
 
+  /** Keep a finished non-streaming answer so an identical request can replay it. */
+  private rememberAnswer(
+    ctx: ForwardContext,
+    route: RouteSettings,
+    lease: KeyLease | undefined,
+    body: string,
+    status: number,
+    contentType: string
+  ): void {
+    if (!ctx.cacheKey || !ctx.cacheTtlMs) return;
+    if (status < 200 || status >= 300) return;
+    this.answers.set(ctx.cacheKey, {
+      body,
+      contentType,
+      provider: route.provider,
+      model: route.model,
+      ...(lease ? { keyIndex: lease.index } : {}),
+      status
+    }, ctx.cacheTtlMs);
+  }
+
   /** Settle token usage, cache tokens, saved conversation and audit fields for a finished attempt. */
   private recordUsage(
     ctx: ForwardContext,
@@ -744,7 +801,24 @@ export class ProxyService {
       cacheWrite: breakdown.cacheWrite
     });
     recordCacheTokens(breakdown.cacheRead, breakdown.cacheWrite);
-    if (conversation) ctx.saveConversation(route.provider, route.model, status, conversation);
+    const costUsd = estimateCost({
+      model: ctx.settings.server.pricing?.models?.[ctx.publicModel] ? ctx.publicModel : route.model,
+      provider: route.provider,
+      promptTokens: breakdown.prompt ?? tokens,
+      completionTokens: breakdown.completion ?? 0,
+      cachedTokens: breakdown.cacheRead,
+      table: ctx.settings.server.pricing
+    });
+    const conversationTokens = {
+      ...(breakdown.prompt !== undefined ? { prompt: breakdown.prompt } : {}),
+      ...(breakdown.completion !== undefined ? { completion: breakdown.completion } : {}),
+      total: breakdown.total ?? tokens,
+      ...(breakdown.cacheRead ? { cached: breakdown.cacheRead } : {})
+    };
+    if (conversation) ctx.saveConversation(route.provider, route.model, status, conversation, { tokens: conversationTokens, ...(costUsd !== undefined ? { costUsd } : {}) });
+    if (costUsd !== undefined) {
+      ctx.audit.costUsd = costUsd;
+    }
     ctx.audit.provider = route.provider;
     ctx.audit.upstreamModel = route.model;
     if (lease) ctx.audit.keyIndex = lease.index;
