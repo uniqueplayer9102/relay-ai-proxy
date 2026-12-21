@@ -140,6 +140,8 @@ export interface Settings {
   models: Record<string, RouteSettings[]>;
   /** Per-model reasoning effort overrides keyed by public model name. Missing entries inherit the server default. */
   modelReasoning?: Record<string, ReasoningEffort>;
+  /** Per-model in-flight request limit keyed by public model name. Missing or 0 means no limit. */
+  modelConcurrent?: Record<string, number>;
   /** Proxy list used for account minting. */
   proxies?: string[];
   modelCatalogs?: Record<string, string[]>;
@@ -160,6 +162,7 @@ export interface PublicSettings {
   providers: Record<string, PublicProviderSettings>;
   models: Record<string, RouteSettings[]>;
   modelReasoning?: Record<string, ReasoningEffort>;
+  modelConcurrent?: Record<string, number>;
   proxies: string[];
   modelCatalogs?: Record<string, string[]>;
   modelAvailability?: Record<string, Record<string, boolean>>;
@@ -200,6 +203,8 @@ export interface SettingsUpdate {
   models?: Record<string, RouteSettings[]>;
   /** Full per-model effort map. An empty string or null removes one entry. */
   modelReasoning?: Record<string, ReasoningEffort | "" | null>;
+  /** Full per-model concurrent limit map. 0, an empty string or null removes one entry. */
+  modelConcurrent?: Record<string, number | "" | null>;
   modelCatalogs?: Record<string, string[]>;
   modelAvailability?: Record<string, Record<string, boolean>>;
 }

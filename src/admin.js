@@ -541,6 +541,7 @@ function renderServerSettings() {
 function syncModelDraft() {
   const models = {};
   const modelReasoning = {};
+  const modelConcurrent = {};
   for (const card of $$(".model-card")) {
     const name = $(".model-public", card).value.trim();
     if (!name) throw new Error("Name your existing public model before adding another.");
@@ -556,9 +557,12 @@ function syncModelDraft() {
     });
     const effort = $(".model-reasoning", card)?.value || "";
     if (effort) modelReasoning[name] = effort;
+    const concurrent = readModelConcurrent(card);
+    if (concurrent) modelConcurrent[name] = concurrent;
   }
   settings.models = models;
   settings.modelReasoning = modelReasoning;
+  settings.modelConcurrent = modelConcurrent;
 }
 
 function catalogModels(name) {
@@ -650,6 +654,19 @@ function modelReasoningHtml(publicModel) {
   return `<label class="field model-reasoning-field"><span>Reasoning effort</span><select class="model-reasoning" data-model-reasoning>${options}</select><small class="model-reasoning-hint">${escapeHtml(hint)}</small></label>`;
 }
 
+function modelConcurrentHtml(publicModel) {
+  const value = settings.modelConcurrent?.[publicModel] ?? "";
+  return `<label class="field model-concurrent-field"><span>Concurrent requests</span><input type="number" class="model-concurrent" min="0" step="1" value="${value}" placeholder="no limit"><small>Max requests running at once for this model, across every provider. Empty or 0 means no limit.</small></label>`;
+}
+
+function readModelConcurrent(card) {
+  const raw = $(".model-concurrent", card)?.value.trim() || "";
+  if (!raw) return 0;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) throw new Error("Model concurrent requests must be a whole number of 0 or more.");
+  return value;
+}
+
 function updateModelReasoningHint(card) {
   const select = $(".model-reasoning", card);
   const hint = $(".model-reasoning-hint", card);
@@ -664,7 +681,7 @@ function modelCardHtml(publicModel, routes, index) {
   const usage = settings.usage?.models?.[publicModel] || {};
   return `<article class="model-card">
     <header class="model-card-header"><h3 class="model-title" title="${escapeHtml(publicModel)}">${escapeHtml(publicModel)}</h3><span class="model-route-count"></span><span class="num model-usage">${number(usage.rpm)}</span><span class="num model-usage">${number(usage.rpd)}</span><span class="num model-usage">${number(usage.tpd)}</span><button class="button danger small" data-delete-model type="button">Delete</button></header>
-    <div class="model-card-body"><div class="model-meta-fields"><label class="field public-model-field"><span>Public model ID</span><input class="model-public" value="${escapeHtml(publicModel)}" spellcheck="false" placeholder="my-fast-model"><small>Clients send this name in their request.</small></label>${modelReasoningHtml(publicModel)}</div>
+    <div class="model-card-body"><div class="model-meta-fields"><label class="field public-model-field"><span>Public model ID</span><input class="model-public" value="${escapeHtml(publicModel)}" spellcheck="false" placeholder="my-fast-model"><small>Clients send this name in their request.</small></label>${modelReasoningHtml(publicModel)}${modelConcurrentHtml(publicModel)}</div>
       <div class="routes-label"><strong>Fallback routes · first available wins</strong><span>Arrows change priority</span></div>
       <div class="routes-list">${routes.map(route => routeHtml(route)).join("")}</div>
       <div class="model-card-footer"><p>Retries happen only before response streaming starts.</p><button class="button ghost small" data-add-route type="button">Add route</button></div>
@@ -740,7 +757,8 @@ function collectSettings() {
     modelCatalogs: discoveredModels,
     modelAvailability: settings.modelAvailability || {},
     models: {},
-    modelReasoning: {}
+    modelReasoning: {},
+    modelConcurrent: {}
   };
   const newProxyKey = $("#new-proxy-key").value;
   if (newProxyKey) update.server.proxyApiKey = newProxyKey;
@@ -762,6 +780,8 @@ function collectSettings() {
     update.models[publicName] = routes;
     const effort = $(".model-reasoning", card)?.value || "";
     if (effort) update.modelReasoning[publicName] = effort;
+    const concurrent = readModelConcurrent(card);
+    if (concurrent) update.modelConcurrent[publicName] = concurrent;
   }
   return update;
 }

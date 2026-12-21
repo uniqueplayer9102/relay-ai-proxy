@@ -50,6 +50,7 @@ Key points about the pipeline:
 - **Routing is data.** `settings.models[publicModel]` is an ordered list of routes. `routeAvailable()` and `routeSupportsEndpoint()` filter routes for the provider switch, per-model availability, and upstream API (`chat/completions`, `responses`, `anthropic`).
 - **Failover happens before any byte reaches the client.** Auth errors, 404/422, 408, 409, 429, and 5xx release the key and try the next enabled key, then the next route. A non-retryable status (for example 400) is returned once every key on that route has been tried.
 - **Cooldowns have two strengths.** A 402 or a 429 with `Retry-After` is a hard cooldown: the same request will not retry that key. A bare 429 is a soft cooldown: other requests skip the key for a minute, but the current request may retry it after the backoff. `hasRetryCandidate()` ignores hard-cooled keys when deciding whether another round is worth starting.
+- **Concurrency limits wait, not fail.** A per-model limit (`modelConcurrent.<publicModel>`) counts each request from acceptance until its response ends, including time spent waiting for a key, and applies across every provider and key. A per-key `concurrent` limit applies on top. When either limit is full the request waits (woken on release, 60 s bound) and returns 429 `key_limits_reached` with `Retry-After: 5` on timeout. Rate and token limits still fail at once. The wait aborts on client disconnect and shutdown.
 - **Streams take over the reply.** Translated Anthropic and Responses streams stay on the Fastify reply path. OpenAI-compatible SSE is hijacked, written through a heartbeat and idle watchdog, and continues automatically when the upstream drops mid-content (up to `AI_PROXY_MAX_CONTINUATIONS`, default 5). The key lease stays held until the stream closes.
 - **Prompt cache tokens are tracked.** Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens` and OpenAI/Responses `prompt_tokens_details.cached_tokens` become a per-request breakdown, per-key and per-model rolling totals in `key-usage.json`, and the prompt-cache columns in the Requests and Overview views.
 
@@ -63,7 +64,8 @@ Key points about the pipeline:
 | `src/providers.ts` | Key pool helpers, auth-failure classification, route compatibility, secret masking, base URL and header construction, proxy address validation. |
 | `src/settings.ts` | Strict validation of `settings.json`, atomic writes, revision counter, `disableKey` / `enableKey` queue, public settings projection with masked key states. |
 | `src/active-requests.ts` | In-memory registry of proxy requests in flight, with masked key labels and read-time durations. No prompts, replies, tokens or client addresses. |
-| `src/key-pool.ts` | `KeyLeaseManager`: usage-balanced leasing by share of the key's RPM limit, in-flight and last-used tiebreaks, soft/hard cooldown parking, cooled counts. |
+| `src/key-pool.ts` | `KeyLeaseManager`: usage-balanced leasing by share of the key's RPM limit, in-flight and last-used tiebreaks, soft/hard cooldown parking, cooled counts, and the shared `waitForFreeSlot` waiter. |
+| `src/model-limits.ts` | `ModelConcurrencyLimiter`: per-public-model in-flight counts and the model-level capacity wait. |
 | `src/key-usage.ts` | Rolling per-key and per-model request/token/cache buckets in `key-usage.json`, with idle-key pruning and dirty-only persistence. |
 | `src/anthropic.ts` | OpenAI Chat ↔ Anthropic Messages translation, including streaming, tools, images, thinking, and cache usage fields. |
 | `src/responses.ts` | OpenAI Chat ↔ Responses API translation for providers that only speak Responses. |
@@ -90,7 +92,7 @@ Key points about the pipeline:
 | Proxy pool state | `proxies-state.json` | Persistent | Per-proxy liveness, cap timer, minted count, key allowance |
 | HF archive snapshots | `tmp/hf-roll/00001.jsonl`, … | Persistent | Local numbered copies double as the next-number counter |
 | HF upload temp | `tmp/hf/export-*/` | Per upload | Removed in `finally` |
-| Health, leases, stats, audit | Process memory | Until restart | Audit holds the newest 500 entries |
+| Health, leases, model limits, stats, audit | Process memory | Until restart | Audit holds the newest 500 entries |
 
 Settings are read through `store.get()`, which returns a defensive clone. `store.revision` increases on every persisted change, and `ProxyService` uses it to cache the redaction secret list instead of rebuilding it per request.
 

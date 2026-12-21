@@ -5,6 +5,7 @@ import { createAnthropicStreamTransform, fromAnthropicResponse, toAnthropicReque
 import { createOpenAiMessagesStream, estimateTokens, fromOpenAiChatCompletion, toOpenAiChatBody } from "./messages.js";
 import { recordAudit, type AuditAttempt, type AuditEntry, type AuditOutcome, type AuditTokens } from "./audit.js";
 import { KeyConcurrencyError, KeyLeaseManager, type KeyCapacityPool, type KeyEntry, type KeyLease } from "./key-pool.js";
+import { ModelConcurrencyLimiter } from "./model-limits.js";
 import { PluginRegistry } from "./plugins.js";
 import { createResponsesStreamTransform, fromResponsesResponse, toResponsesRequest } from "./responses.js";
 import { applyOpenAiChatReasoning, applyResponsesReasoning, ReasoningError, resolveReasoning, responseReasoningOptions, stripResponseReasoningOptions, type ReasoningOverride } from "./reasoning.js";
@@ -171,6 +172,8 @@ export class ProxyService {
   readonly answers = new AnswerCache();
   /** Requests running right now, exposed read-only to the admin. */
   readonly active = new ActiveRequestRegistry();
+  /** Per-model in-flight request limit, set by modelConcurrent in settings. */
+  readonly models = new ModelConcurrencyLimiter();
 
   constructor(
     private readonly store: SettingsStore,
@@ -186,6 +189,7 @@ export class ProxyService {
     for (const controller of this.activeRequests) controller.abort(new Error("Server shutting down."));
     this.activeRequests.clear();
     this.active.clear();
+    this.models.clear();
   }
 
   /** Secret list for redaction, rebuilt only when settings change. */
@@ -356,7 +360,38 @@ export class ProxyService {
     reply.raw.once("close", onWaitClientGone);
     let capacityWaitDeadline: number | undefined;
     let round = 0;
+    // The model slot is held until the response finishes, including a stream.
+    let releaseModel: (() => void) | undefined;
+    const releaseModelSlot = (): void => { releaseModel?.(); };
+    reply.raw.once("finish", releaseModelSlot);
+    reply.raw.once("close", releaseModelSlot);
     try {
+      const modelLimit = settings.modelConcurrent?.[publicModel];
+      if (modelLimit !== undefined && modelLimit > 0) {
+        const modelDeadline = Date.now() + this.capacityWaitMs;
+        let modelWaited = "capacity" as "capacity" | "timeout";
+        for (;;) {
+          releaseModel = this.models.tryEnter(publicModel, modelLimit);
+          if (releaseModel) break;
+          const remaining = modelDeadline - Date.now();
+          if (remaining <= 0) {
+            modelWaited = "timeout";
+            break;
+          }
+          try {
+            modelWaited = await this.models.waitForSlot(publicModel, modelLimit, { timeoutMs: remaining, signal: waitAbort.signal });
+          } catch {
+            // Client disconnected or the server is shutting down.
+            return undefined;
+          }
+          if (modelWaited === "timeout") break;
+        }
+        if (modelWaited === "timeout" || !releaseModel) {
+          completeAudit("key_limits", 429);
+          reply.header("retry-after", String(CAPACITY_RETRY_AFTER_SECONDS));
+          return sendError(429, "This model reached its concurrent request limit.", "rate_limit_error", "key_limits_reached");
+        }
+      }
       while (round < MAX_REQUEST_ATTEMPTS) {
         let capacity = false;
         for (const route of candidates) {
@@ -407,6 +442,8 @@ export class ProxyService {
       this.activeRequests.delete(waitAbort);
       request.raw.off("aborted", onWaitClientGone);
       reply.raw.off("close", onWaitClientGone);
+      // A response that never finishes (aborted early) must not leak its slot.
+      if (reply.raw.writableEnded || reply.raw.destroyed) releaseModelSlot();
     }
 
     if (lastClientError) {

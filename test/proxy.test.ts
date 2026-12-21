@@ -954,6 +954,149 @@ test("a client abort during a concurrent wait stops the wait without an upstream
   await app.close();
 });
 
+test("a model concurrent limit makes the next request wait and then succeed", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.modelConcurrent = { demo: 1 };
+  let calls = 0;
+  let openGate: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { openGate = resolve; });
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+    calls += 1;
+    await gate;
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const firstPromise = app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  await waitFor(async () => calls === 1);
+  let secondSettled = false;
+  const secondPromise = app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() })
+    .finally(() => { secondSettled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(secondSettled, false, "the model limit makes the request wait");
+  assert.equal(calls, 1, "the waiting request does not reach the upstream");
+  openGate?.();
+  const [first, second] = await Promise.all([firstPromise, secondPromise]);
+  assert.equal(first.statusCode, 200);
+  assert.equal(second.statusCode, 200, "the waiting request runs after the slot frees");
+  assert.equal(calls, 2);
+  await app.close();
+});
+
+test("a model concurrent limit wait that times out returns 429 with Retry-After", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.modelConcurrent = { demo: 1 };
+  let calls = 0;
+  let openGate: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { openGate = resolve; });
+  const app = await buildApp(storeFor(settings), { logger: false, capacityWaitMs: 150, fetchImpl: async () => {
+    calls += 1;
+    await gate;
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const firstPromise = app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  await waitFor(async () => calls === 1);
+  const startedAt = Date.now();
+  const waited = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(waited.statusCode, 429);
+  assert.equal(waited.json().error.code, "key_limits_reached");
+  assert.equal(waited.headers["retry-after"], "5");
+  assert.ok(Date.now() - startedAt >= 100, "the request waited before it failed");
+  openGate?.();
+  assert.equal((await firstPromise).statusCode, 200);
+  await app.close();
+});
+
+test("a client abort during a model wait gives the slot back", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.modelConcurrent = { demo: 1 };
+  let calls = 0;
+  let openGate: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { openGate = resolve; });
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+    calls += 1;
+    await gate;
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  const address = app.server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  const url = `http://127.0.0.1:${port}/v1/chat/completions`;
+  const headers = { authorization: "Bearer test-proxy-key", "content-type": "application/json" };
+  const firstPromise = fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody()) });
+  await waitFor(async () => calls === 1);
+  const client = new AbortController();
+  const waiting = fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody()), signal: client.signal }).catch(() => undefined);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  client.abort();
+  await waiting;
+  assert.equal(calls, 1, "the waiting request never reaches the upstream");
+  openGate?.();
+  const first = await firstPromise;
+  assert.equal(first.status, 200);
+  await first.text();
+  const next = await fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody()) });
+  assert.equal(next.status, 200, "the model slot is free after the aborted wait");
+  await next.text();
+  await app.close();
+});
+
+test("a model limit and a per-key limit both apply to one request", async () => {
+  // The key limit waits even though the model has room.
+  const keyLimited = configuration();
+  keyLimited.models.demo = [keyLimited.models.demo[0]];
+  keyLimited.modelConcurrent = { demo: 2 };
+  keyLimited.providers.unorouter.apiKey = "only-key";
+  keyLimited.providers.unorouter.apiKeys = ["only-key"];
+  keyLimited.providers.unorouter.keyLimits = { "only-key": { concurrent: 1 } };
+  let keyCalls = 0;
+  let openKeyGate: (() => void) | undefined;
+  const keyGate = new Promise<void>((resolve) => { openKeyGate = resolve; });
+  const keyApp = await buildApp(storeFor(keyLimited), { logger: false, fetchImpl: async () => {
+    keyCalls += 1;
+    await keyGate;
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const keyFirst = keyApp.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  await waitFor(async () => keyCalls === 1);
+  let keySecondSettled = false;
+  const keySecond = keyApp.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() })
+    .finally(() => { keySecondSettled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(keySecondSettled, false, "the key limit makes the request wait");
+  openKeyGate?.();
+  assert.deepEqual((await Promise.all([keyFirst, keySecond])).map((response) => response.statusCode), [200, 200]);
+  assert.equal(keyCalls, 2);
+  await keyApp.close();
+
+  // The model limit waits even though another key is free.
+  const modelLimited = configuration();
+  modelLimited.models.demo = [modelLimited.models.demo[0]];
+  modelLimited.modelConcurrent = { demo: 1 };
+  modelLimited.providers.unorouter.apiKey = "key-a";
+  modelLimited.providers.unorouter.apiKeys = ["key-a", "key-b"];
+  let modelCalls = 0;
+  let openModelGate: (() => void) | undefined;
+  const modelGate = new Promise<void>((resolve) => { openModelGate = resolve; });
+  const modelApp = await buildApp(storeFor(modelLimited), { logger: false, fetchImpl: async () => {
+    modelCalls += 1;
+    await modelGate;
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const modelFirst = modelApp.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  await waitFor(async () => modelCalls === 1);
+  let modelSecondSettled = false;
+  const modelSecond = modelApp.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() })
+    .finally(() => { modelSecondSettled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(modelSecondSettled, false, "the model limit makes the request wait even with a free key");
+  assert.equal(modelCalls, 1);
+  openModelGate?.();
+  assert.deepEqual((await Promise.all([modelFirst, modelSecond])).map((response) => response.statusCode), [200, 200]);
+  await modelApp.close();
+});
+
 test("a concurrent slot is released after an upstream error", async () => {
   const settings = configuration();
   settings.models.demo = [settings.models.demo[0]];
@@ -2027,6 +2170,8 @@ test("the dashboard and its static assets are available", async () => {
   assert.match(script.body, /server-log-conversations/);
   assert.match(script.body, /model-reasoning/);
   assert.match(script.body, /modelReasoning/);
+  assert.match(script.body, /modelConcurrent/);
+  assert.match(script.body, /model-concurrent/);
   assert.match(script.body, /KEY_LIMIT_KINDS/);
   assert.match(script.body, /data-key-limit/);
   assert.match(dashboard.body, /id="toggle-error-groups"/);
@@ -2186,6 +2331,36 @@ test("per-model reasoning effort parses, persists, and drops stale or invalid en
   await store.update({ modelReasoning: { demo: "" } });
   assert.equal(store.get().modelReasoning, undefined, "clearing the map removes the override");
   await assert.rejects(store.update({ modelReasoning: { demo: "turbo" as never } }), /modelReasoning\.demo/);
+});
+
+test("per-model concurrent limits parse, persist, and stay optional for old settings", async () => {
+  const settings = configuration();
+  settings.modelConcurrent = { demo: 2 };
+  assert.equal(validateSettings(settings).modelConcurrent?.demo, 2);
+  const invalid = configuration();
+  invalid.modelConcurrent = { demo: 1.5 };
+  assert.throws(() => validateSettings(invalid), /modelConcurrent\.demo/);
+  const zero = configuration();
+  zero.modelConcurrent = { demo: 0 };
+  assert.equal(validateSettings(zero).modelConcurrent, undefined, "0 is stored as no limit");
+  const stale = configuration();
+  stale.modelConcurrent = { removed: 3 };
+  assert.equal(validateSettings(stale).modelConcurrent, undefined, "entries for unknown models are dropped");
+
+  // A settings file without the field keeps loading and acts as no limit.
+  const legacy = configuration();
+  assert.equal("modelConcurrent" in legacy, false);
+  assert.equal(validateSettings(legacy).modelConcurrent, undefined);
+  const legacyStore = new SettingsStore(legacy);
+  assert.deepEqual(legacyStore.getPublic().modelConcurrent, {});
+
+  const store = storeFor();
+  const saved = await store.update({ modelConcurrent: { demo: 3 } });
+  assert.equal(store.get().modelConcurrent?.demo, 3);
+  assert.equal(saved.modelConcurrent?.demo, 3, "the saved map is returned to the browser");
+  await store.update({ modelConcurrent: { demo: 0 } });
+  assert.equal(store.get().modelConcurrent, undefined, "0 removes the limit");
+  await assert.rejects(store.update({ modelConcurrent: { demo: 1.5 } }), /modelConcurrent\.demo/);
 });
 
 test("per-model reasoning effort beats the global default and still yields to the client", async () => {

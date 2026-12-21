@@ -25,6 +25,53 @@ export interface KeyCapacityPool {
   entries: KeyEntry[];
 }
 
+export interface CapacityWaitOptions {
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * Wait until `hasRoom()` is true after a wake, or until the timeout passes.
+ * `subscribe` registers a wake callback and returns an unsubscribe function.
+ * Shared by the per-key and per-model concurrency waits.
+ */
+export function waitForFreeSlot(
+  hasRoom: () => boolean,
+  subscribe: (wake: () => void) => () => void,
+  options: CapacityWaitOptions
+): Promise<"capacity" | "timeout"> {
+  if (hasRoom()) return Promise.resolve("capacity");
+  if (!(options.timeoutMs > 0)) return Promise.resolve("timeout");
+  if (options.signal?.aborted) return Promise.reject(options.signal.reason ?? new Error("Request aborted."));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let unsubscribe: (() => void) | undefined;
+    const finish = (value: "capacity" | "timeout"): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsubscribe?.();
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    const wake = (): void => {
+      if (hasRoom()) finish("capacity");
+    };
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsubscribe?.();
+      options.signal?.removeEventListener("abort", onAbort);
+      reject(options.signal?.reason ?? new Error("Request aborted."));
+    };
+    const timer = setTimeout(() => finish("timeout"), options.timeoutMs);
+    timer.unref?.();
+    unsubscribe = subscribe(wake);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /** Used share of the key's per-minute limit; the pool baseline divides unlimited keys. */
 function share(entry: KeyEntry, baseline: number): number {
   const requests = entry.used ?? 0;
@@ -77,41 +124,19 @@ export class KeyLeaseManager {
    */
   waitForCapacity(
     pools: KeyCapacityPool[],
-    options: { timeoutMs: number; signal?: AbortSignal }
+    options: CapacityWaitOptions
   ): Promise<"capacity" | "timeout"> {
-    const hasRoom = (): boolean => pools.some((pool) => {
-      const counts = this.inUse.get(pool.provider);
-      return pool.entries.some((entry) => this.hasCapacity(pool.provider, entry, counts));
-    });
-    if (hasRoom()) return Promise.resolve("capacity");
-    if (!(options.timeoutMs > 0)) return Promise.resolve("timeout");
-    if (options.signal?.aborted) return Promise.reject(options.signal.reason ?? new Error("Request aborted."));
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const finish = (value: "capacity" | "timeout"): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.wakers.delete(wake);
-        options.signal?.removeEventListener("abort", onAbort);
-        resolve(value);
-      };
-      const wake = (): void => {
-        if (hasRoom()) finish("capacity");
-      };
-      const onAbort = (): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.wakers.delete(wake);
-        options.signal?.removeEventListener("abort", onAbort);
-        reject(options.signal?.reason ?? new Error("Request aborted."));
-      };
-      const timer = setTimeout(() => finish("timeout"), options.timeoutMs);
-      timer.unref?.();
-      this.wakers.add(wake);
-      options.signal?.addEventListener("abort", onAbort, { once: true });
-    });
+    return waitForFreeSlot(
+      () => pools.some((pool) => {
+        const counts = this.inUse.get(pool.provider);
+        return pool.entries.some((entry) => this.hasCapacity(pool.provider, entry, counts));
+      }),
+      (wake) => {
+        this.wakers.add(wake);
+        return () => { this.wakers.delete(wake); };
+      },
+      options
+    );
   }
 
   /**

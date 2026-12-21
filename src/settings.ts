@@ -335,6 +335,18 @@ export function validateSettings(input: unknown): Settings {
     modelReasoning[modelName] = value as ReasoningEffort;
   }
 
+  const rawModelConcurrent = root.modelConcurrent === undefined ? {} : object(root.modelConcurrent, "modelConcurrent");
+  const modelConcurrent: Record<string, number> = {};
+  for (const [modelName, value] of Object.entries(rawModelConcurrent)) {
+    // Stale entries for removed models are dropped, matching other nested maps.
+    if (!Object.hasOwn(models, modelName)) continue;
+    if (value === undefined || value === null || value === "" || value === 0) continue;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 1_000_000_000) {
+      throw new SettingsValidationError(`modelConcurrent.${modelName} must be a positive integer, or empty.`);
+    }
+    modelConcurrent[modelName] = value;
+  }
+
   const modelCatalogsRaw = root.modelCatalogs === undefined ? {} : object(root.modelCatalogs, "modelCatalogs");
   const modelCatalogs: Record<string, string[]> = {};
   for (const [providerName, values] of Object.entries(modelCatalogsRaw)) {
@@ -441,6 +453,7 @@ export function validateSettings(input: unknown): Settings {
     providers,
     models,
     ...(Object.keys(modelReasoning).length ? { modelReasoning } : {}),
+    ...(Object.keys(modelConcurrent).length ? { modelConcurrent } : {}),
     proxies: [...new Set(proxies)],
     modelCatalogs,
     modelAvailability,
@@ -621,6 +634,7 @@ export class SettingsStore {
       providers,
       models: settings.models,
       modelReasoning: settings.modelReasoning || {},
+      modelConcurrent: settings.modelConcurrent || {},
       proxies: settings.proxies || [],
       modelCatalogs: settings.modelCatalogs || {},
       modelAvailability: settings.modelAvailability || {},
@@ -734,6 +748,15 @@ export class SettingsStore {
           nextModelReasoning[name] = value as ReasoningEffort;
         }
         next.modelReasoning = nextModelReasoning;
+      }
+      if (update.modelConcurrent !== undefined) {
+        const entries = Object.entries(object(update.modelConcurrent, "modelConcurrent"));
+        const nextModelConcurrent: Record<string, number> = {};
+        for (const [name, value] of entries) {
+          if (value === "" || value === null || value === undefined || value === 0) continue;
+          nextModelConcurrent[name] = value as number;
+        }
+        next.modelConcurrent = nextModelConcurrent;
       }
       if (update.proxies !== undefined) next.proxies = structuredClone(update.proxies);
       const rawUpdate = update as SettingsUpdate & {
