@@ -28,7 +28,7 @@ sequenceDiagram
     P->>P: resolve model route list, reasoning override, secrets (cached by revision)
     loop up to 3 rounds
         loop each route in order
-            P->>K: acquire least-busy enabled key
+            P->>K: acquire least-used enabled key
             P->>U: canUse(key limits) + recordRequest
             P->>P: translate or rewrite request (Anthropic, Responses, reasoning, plugins)
             P->>F: POST upstream (hard timeout, then idle timeout)
@@ -62,7 +62,7 @@ Key points about the pipeline:
 | `src/proxy.ts` | `ProxyService.forward` with `tryRoute`, `runAttempt`, translated-stream helpers, pass-through stream pump, usage settlement, and audit finalization. |
 | `src/providers.ts` | Key pool helpers, auth-failure classification, route compatibility, secret masking, base URL and header construction, proxy address validation. |
 | `src/settings.ts` | Strict validation of `settings.json`, atomic writes, revision counter, `disableKey` / `enableKey` queue, public settings projection with masked key states. |
-| `src/key-pool.ts` | `KeyLeaseManager`: least-busy leasing, rotation, soft/hard cooldown parking, cooled counts. |
+| `src/key-pool.ts` | `KeyLeaseManager`: usage-balanced leasing by share of the key's RPM limit, in-flight and last-used tiebreaks, soft/hard cooldown parking, cooled counts. |
 | `src/key-usage.ts` | Rolling per-key and per-model request/token/cache buckets in `key-usage.json`, with idle-key pruning and dirty-only persistence. |
 | `src/anthropic.ts` | OpenAI Chat ↔ Anthropic Messages translation, including streaming, tools, images, thinking, and cache usage fields. |
 | `src/responses.ts` | OpenAI Chat ↔ Responses API translation for providers that only speak Responses. |

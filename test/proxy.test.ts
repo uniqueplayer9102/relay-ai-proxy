@@ -491,7 +491,10 @@ test("key pools fail over before moving to the next provider", async () => {
   } });
   const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
   assert.equal(response.statusCode, 200);
-  assert.deepEqual(calls, ["Bearer unorouter-secret", "Bearer second-key", "Bearer pollinations-secret"]);
+  assert.equal(calls.length, 3);
+  // Both keys of the first provider are tried before the next provider.
+  assert.deepEqual([...calls.slice(0, 2)].sort(), ["Bearer second-key", "Bearer unorouter-secret"]);
+  assert.equal(calls[2], "Bearer pollinations-secret");
   await app.close();
 });
 
@@ -521,7 +524,7 @@ test("any upstream error moves to another key", async () => {
   } });
   const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
   assert.equal(response.statusCode, 200);
-  assert.deepEqual(calls, ["Bearer unorouter-secret", "Bearer second-key"]);
+  assert.deepEqual([...calls].sort(), ["Bearer second-key", "Bearer unorouter-secret"]);
   await app.close();
 });
 
@@ -720,6 +723,103 @@ test("key leasing never waits when all keys are busy", async () => {
   first.release();
   second.release();
   assert.equal(leases.active("provider"), 0);
+});
+
+function leaseEntries(provider: string, keys: string[], usage: KeyUsageTracker, rpmLimits: Record<string, number> = {}) {
+  return keys.map((key, index) => ({
+    key,
+    index,
+    used: usage.keyUsage(provider, key).rpm,
+    ...(rpmLimits[key] ? { rpmLimit: rpmLimits[key] } : {})
+  }));
+}
+
+async function usageTracker(): Promise<KeyUsageTracker> {
+  const usage = new KeyUsageTracker(join(temporaryDirectory, `${crypto.randomUUID()}-usage.json`));
+  await usage.load();
+  return usage;
+}
+
+test("key leasing rotates 1, 2, 3 without reusing a key that just served", async () => {
+  const usage = await usageTracker();
+  const leases = new KeyLeaseManager();
+  const keys = ["key-a", "key-b", "key-c"];
+  const picked: string[] = [];
+  for (let index = 0; index < keys.length; index += 1) {
+    const lease = await leases.acquire("provider", leaseEntries("provider", keys, usage));
+    picked.push(lease.key);
+    usage.recordRequest("provider", lease.key, "demo");
+    lease.release();
+  }
+  assert.deepEqual(picked, keys);
+});
+
+test("key leasing wraps back to the least-used key after every key served", async () => {
+  const usage = await usageTracker();
+  const leases = new KeyLeaseManager();
+  const keys = ["key-a", "key-b", "key-c"];
+  const picked: string[] = [];
+  for (let index = 0; index < keys.length * 2; index += 1) {
+    const lease = await leases.acquire("provider", leaseEntries("provider", keys, usage));
+    picked.push(lease.key);
+    usage.recordRequest("provider", lease.key, "demo");
+    lease.release();
+  }
+  assert.deepEqual(picked, [...keys, ...keys]);
+});
+
+test("key leasing spreads by share of the per-key rpm limit", async () => {
+  const usage = await usageTracker();
+  const leases = new KeyLeaseManager();
+  const keys = ["low-limit", "high-limit"];
+  const limits = { "low-limit": 10, "high-limit": 100 };
+  const picked: string[] = [];
+  for (let index = 0; index < 11; index += 1) {
+    const lease = await leases.acquire("provider", leaseEntries("provider", keys, usage, limits));
+    picked.push(lease.key);
+    usage.recordRequest("provider", lease.key, "demo");
+    lease.release();
+  }
+  assert.equal(picked[0], "low-limit");
+  assert.equal(picked.filter((key) => key === "low-limit").length, 1);
+  assert.equal(picked.filter((key) => key === "high-limit").length, 10);
+});
+
+test("key leasing skips cooled keys and spreads concurrent requests", async () => {
+  const usage = await usageTracker();
+  const leases = new KeyLeaseManager();
+  const keys = ["key-a", "key-b", "key-c"];
+  leases.cooldown("provider", "key-a", 60_000);
+  const first = await leases.acquire("provider", leaseEntries("provider", keys, usage));
+  assert.equal(first.key, "key-b");
+  first.release();
+  const spread = new KeyLeaseManager();
+  const concurrent = await Promise.all([
+    spread.acquire("provider", leaseEntries("provider", keys, usage)),
+    spread.acquire("provider", leaseEntries("provider", keys, usage)),
+    spread.acquire("provider", leaseEntries("provider", keys, usage))
+  ]);
+  assert.deepEqual(concurrent.map((lease) => lease.key).sort(), keys);
+  for (const lease of concurrent) lease.release();
+});
+
+test("a request skips a key that already used its rpm limit", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.providers.unorouter.apiKey = "spent-key";
+  settings.providers.unorouter.apiKeys = ["spent-key", "fresh-key"];
+  settings.providers.unorouter.keyLimits = { "spent-key": { rpm: 1 } };
+  const usage = await usageTracker();
+  usage.recordRequest("unorouter", "spent-key", "demo");
+  const calls: string[] = [];
+  const app = await buildApp(storeFor(settings), { logger: false, keyUsage: usage, fetchImpl: async (_input, init) => {
+    calls.push(new Headers(init?.headers).get("authorization") || "");
+    return new Response("{}", { status: 200 });
+  } });
+  const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(calls, ["Bearer fresh-key"]);
+  await app.close();
 });
 
 test("repeated upstream failures raise a provider warning", async () => {

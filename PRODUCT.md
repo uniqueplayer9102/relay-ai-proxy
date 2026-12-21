@@ -30,7 +30,7 @@ The proxy is self-hosted and runs as a single Node.js process with no database. 
 
 - OpenAI-compatible surface: `GET /v1/models`, `GET /v1/models/:model`, `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/embeddings`, mirrored under `/paid/v1` and `/open/v1`.
 - Ordered route failover with up to three retry rounds. Auth failures disable the key. 402 and `Retry-After` 429s are hard cooldowns. Other 429s are soft cooldowns.
-- Per-key least-busy leasing; keys are released when a response or stream ends.
+- Per-key usage-balanced leasing: smallest share of the key's RPM limit, then fewest in-flight requests; keys are released when a response or stream ends.
 - Per-key, per-route, and per-provider RPM/RPD/TPD limits. All keys at a limit returns HTTP 429 `key_limits_reached`.
 - Anthropic Messages translation, Responses translation for chat, Cloudflare Workers AI URL generation, and local provider plugins.
 - Prompt-cache token accounting for Anthropic and OpenAI/Responses usage shapes.

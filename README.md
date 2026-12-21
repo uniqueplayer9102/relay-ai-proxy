@@ -16,7 +16,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full request lifecycle, subsystem
 - **OpenAI-compatible surface** at `/v1`, `/paid/v1`, and `/open/v1`: models, chat completions, responses, and embeddings.
 - **Model-aware routing.** A public model name maps to an ordered list of provider/model routes.
 - **Automatic failover.** Network errors, timeouts, auth failures, rate limits, unavailable models, and upstream 5xx responses move to the next key or provider.
-- **Key leasing.** Each in-flight response leases one provider key and releases it when the response or stream finishes. Concurrent responses rotate across the least-busy keys without waiting.
+- **Key leasing.** Each in-flight response leases one provider key and releases it when the response or stream finishes. The key with the smallest share of its per-minute limit is picked first, so a key that just served is skipped until the others catch up. The in-flight count breaks ties.
 - **Per-key limits.** RPM, RPD and TPD can be set per key, per route, and per provider. Keys at their limit are skipped before the upstream call.
 - **Key health.** A key that fails authentication is disabled and kept out of the pool. A provider with one bad key in a working pool shows a warning instead of going offline.
 - **Provider adapters.** OpenAI-compatible passthrough, Anthropic Messages translation, Responses-to-Chat translation, and Cloudflare Workers AI.
@@ -360,7 +360,7 @@ Routes are tried in order:
 }
 ```
 
-Within a route, provider keys are leased in rotation. Any upstream error releases the key and retries another enabled key on the same route. Retryable failures then continue to the next provider route. A full pass over the routes is retried up to three rounds with exponential backoff (200 ms, 400 ms), and only while some route still has an enabled, non-rejected key that is not in a hard cooldown and is under its limits.
+Within a route, provider keys are leased by recent usage: the key with the smallest share of its RPM limit (`used / limit`) is picked, and a key that served in the last minute is picked again only after every usable key has served. The in-flight count, then the per-key last-used time, break ties. Any upstream error releases the key and retries another enabled key on the same route. Retryable failures then continue to the next provider route. A full pass over the routes is retried up to three rounds with exponential backoff (200 ms, 400 ms), and only while some route still has an enabled, non-rejected key that is not in a hard cooldown and is under its limits.
 
 Cooldowns after rate-limit or quota responses have two strengths:
 

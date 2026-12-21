@@ -3,7 +3,7 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import { createAnthropicStreamTransform, fromAnthropicResponse, toAnthropicRequest } from "./anthropic.js";
 import { createOpenAiMessagesStream, estimateTokens, fromOpenAiChatCompletion, toOpenAiChatBody } from "./messages.js";
 import { recordAudit, type AuditAttempt, type AuditEntry, type AuditOutcome, type AuditTokens } from "./audit.js";
-import { KeyLeaseManager, type KeyLease } from "./key-pool.js";
+import { KeyLeaseManager, type KeyEntry, type KeyLease } from "./key-pool.js";
 import { PluginRegistry } from "./plugins.js";
 import { createResponsesStreamTransform, fromResponsesResponse, toResponsesRequest } from "./responses.js";
 import { applyOpenAiChatReasoning, applyResponsesReasoning, ReasoningError, resolveReasoning, responseReasoningOptions, stripResponseReasoningOptions, type ReasoningOverride } from "./reasoning.js";
@@ -412,11 +412,17 @@ export class ProxyService {
     while (true) {
       const remainingKeys = keys.filter((entry) => !attemptedKeys.has(entry.index));
       if (!remainingKeys.length) break;
-      const usableKeys = remainingKeys.filter((entry) => this.usage.canUse(
-        route.provider,
-        entry.key,
-        resolveKeyLimits(providerConfig.limits, route.limits, providerConfig.keyLimits?.[entry.key])
-      ));
+      const usableKeys: KeyEntry[] = [];
+      for (const entry of remainingKeys) {
+        const limits = resolveKeyLimits(providerConfig.limits, route.limits, providerConfig.keyLimits?.[entry.key]);
+        const usage = this.usage.keyUsage(route.provider, entry.key);
+        if (!this.usage.canUse(route.provider, entry.key, limits)) continue;
+        usableKeys.push({
+          ...entry,
+          used: usage.rpm,
+          ...(limits.rpm !== undefined && limits.rpm > 0 ? { rpmLimit: limits.rpm } : {})
+        });
+      }
       if (!usableKeys.length) {
         // The pool is exhausted by limits. Do not wait: tell the caller.
         limitReached = true;
@@ -456,7 +462,7 @@ export class ProxyService {
     ctx: ForwardContext,
     route: RouteSettings,
     providerConfig: ProviderSettings,
-    usableKeys: Array<{ key: string; index: number }>,
+    usableKeys: KeyEntry[],
     attemptedKeys: Set<number>,
     rejectedKeys: Map<RouteSettings, Set<number>>
   ): Promise<AttemptResult> {

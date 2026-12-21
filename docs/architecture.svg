@@ -101,7 +101,7 @@
       <rect x="574" y="256" width="276" height="58" rx="5" fill="#17191b" stroke="#25282b"/>
       <text x="588" y="273" fill="#e7e9ea" font-weight="600">2 · Lease key · try route</text>
       <text x="588" y="288" fill="#8b9196" font-size="10.5">enabled keys → canUse(limits) → acquire()</text>
-      <text x="588" y="303" fill="#8b9196" font-size="10.5">least-busy + rotation · skip hard-cooled · 3 rounds</text>
+      <text x="588" y="303" fill="#8b9196" font-size="10.5">usage-balanced · skip hard-cooled · 3 rounds</text>
 
       <rect x="574" y="322" width="276" height="40" rx="5" fill="#17191b" stroke="#25282b"/>
       <text x="588" y="339" fill="#e7e9ea" font-weight="600">3 · Prepare upstream call</text>

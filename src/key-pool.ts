@@ -1,10 +1,22 @@
 export interface KeyEntry {
   key: string;
   index: number;
+  /** Requests this key served in the current rolling minute. */
+  used?: number;
+  /** Requests per minute allowed for this key; undefined when it has no limit. */
+  rpmLimit?: number;
 }
 
 export interface KeyLease extends KeyEntry {
   release: () => void;
+}
+
+/** Used share of the key's per-minute limit; the pool baseline divides unlimited keys. */
+function share(entry: KeyEntry, baseline: number): number {
+  const requests = entry.used ?? 0;
+  if (!requests) return 0;
+  const limit = entry.rpmLimit && entry.rpmLimit > 0 ? entry.rpmLimit : baseline;
+  return requests / limit;
 }
 
 interface CooldownEntry {
@@ -15,12 +27,23 @@ interface CooldownEntry {
 
 /**
  * Assigns one key per response and releases it when the response finishes.
- * Prefers the least-busy key. If every key is busy, it still assigns one
- * (rotating through the pool) instead of making the request wait.
+ *
+ * Selection is balanced by recent usage instead of round-robin:
+ * 1. Rank by the share of the key's per-minute limit that it already used in
+ *    the rolling RPM window (`used / rpmLimit`). A key with no limit uses the
+ *    highest RPM limit in the pool as the divisor, so an unlimited key is not
+ *    favoured over a limited one. An unused key scores 0, so no key that
+ *    served within the last minute is picked while another key served none.
+ * 2. On equal share, prefer the key with fewer in-flight requests.
+ * 3. On a further tie, prefer the key used longest ago (per-key timestamp),
+ *    then the lower index. This keeps the order stable when keys get parked.
+ *
+ * If every key is busy, it still assigns one (the least-used key) instead of
+ * making the request wait.
  */
 export class KeyLeaseManager {
   private readonly inUse = new Map<string, Map<string, number>>();
-  private readonly rotation = new Map<string, number>();
+  private readonly lastUsed = new Map<string, Map<string, number>>();
   private readonly cooled = new Map<string, Map<string, CooldownEntry>>();
 
   /**
@@ -86,11 +109,16 @@ export class KeyLeaseManager {
       const soonest = Math.min(...entries.map((entry) => cooledMap?.get(entry.key)?.until ?? 0));
       pool = entries.filter((entry) => (cooledMap?.get(entry.key)?.until ?? 0) === soonest);
     }
-    const minimum = Math.min(...pool.map((entry) => counts.get(entry.key) ?? 0));
-    const leastBusy = pool.filter((entry) => (counts.get(entry.key) ?? 0) === minimum);
-    const cursor = this.rotation.get(provider) ?? 0;
-    const chosen = leastBusy[cursor % leastBusy.length];
-    this.rotation.set(provider, cursor + 1);
+    const baseline = Math.max(0, ...pool.map((entry) => entry.rpmLimit ?? 0)) || 1;
+    const used = this.lastUsedFor(provider);
+    const ranked = [...pool].sort((a, b) =>
+      share(a, baseline) - share(b, baseline)
+      || (counts.get(a.key) ?? 0) - (counts.get(b.key) ?? 0)
+      || (used.get(a.key) ?? 0) - (used.get(b.key) ?? 0)
+      || a.index - b.index
+    );
+    const chosen = ranked[0];
+    used.set(chosen.key, now);
     counts.set(chosen.key, (counts.get(chosen.key) ?? 0) + 1);
 
     let released = false;
@@ -104,6 +132,15 @@ export class KeyLeaseManager {
         else counts.set(chosen.key, current - 1);
       }
     });
+  }
+
+  private lastUsedFor(provider: string): Map<string, number> {
+    let value = this.lastUsed.get(provider);
+    if (!value) {
+      value = new Map();
+      this.lastUsed.set(provider, value);
+    }
+    return value;
   }
 
   /** Current number of in-flight responses using this provider. */
