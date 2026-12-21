@@ -385,6 +385,11 @@ export function validateSettings(input: unknown): Settings {
     trustProxy = boolean(rawServer.trustProxy, "server.trustProxy");
   }
 
+  let logConversations: boolean | undefined;
+  if (rawServer.logConversations !== undefined && rawServer.logConversations !== null && rawServer.logConversations !== "") {
+    logConversations = boolean(rawServer.logConversations, "server.logConversations");
+  }
+
   let answerCacheTtlSec: number | undefined;
   if (rawServer.answerCacheTtlSec !== undefined && rawServer.answerCacheTtlSec !== null && rawServer.answerCacheTtlSec !== "") {
     answerCacheTtlSec = numberInRange(rawServer.answerCacheTtlSec, "server.answerCacheTtlSec", 0, 86_400);
@@ -411,6 +416,7 @@ export function validateSettings(input: unknown): Settings {
       timeoutMs: numberInRange(rawServer.timeoutMs, "server.timeoutMs", 1000, 600_000),
       ...(rateLimitRpm === undefined || rateLimitRpm === 0 ? {} : { rateLimitRpm }),
       ...(trustProxy ? { trustProxy } : {}),
+      ...(logConversations === false ? { logConversations: false } : {}),
       ...(answerCacheTtlSec === undefined || answerCacheTtlSec === 0 ? {} : { answerCacheTtlSec }),
       ...(corsOrigins?.length ? { corsOrigins } : {}),
       ...(pricing ? { pricing } : {}),

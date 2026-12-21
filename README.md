@@ -185,6 +185,8 @@ Proxies are used to mint Hanzo free-account keys.
 
 ### Chats and Hugging Face export
 
+**No-log mode.** Clear **Save chats to the conversation log** in settings -> Server (`server.logConversations: false`) to stop new chat records. Every endpoint still works, nothing is appended to `conversations.jsonl`, and the Chats page and chat export show no new entries. Saved chats stay readable and exportable. The answer cache is off while no-log is on. Stats, key usage, error summaries and the audit trail still update without message content.
+
 The **Chats** page lists saved conversations from `conversations.jsonl`, newest first, with bodies loaded only when you open a row. The list is backed by an in-memory byte-range index. When the file only grew, only the appended bytes are parsed, and an external append is picked up the next time the list is requested. At 50 MB (`AI_PROXY_CONVERSATIONS_MAX_BYTES`) the active file rotates to `.1`.
 
 **Repeated-history deltas.** Agent loops resend the whole chat history on every step, so consecutive saved conversations share long message prefixes. When a new conversation starts with the messages of an earlier saved one (matched by a hash of the prefix at checkpoints, and only when the messages are at least 4 KB), Relay stores only the new suffix plus `messagesBase: { id, count }`; the API, the Chats button and the Hugging Face snapshots merge the chain back into the full `messages` array. A delta is never used when the append would rotate the file, and kept delta rows are materialized if their base gets archived. Old full records already in the log still work. In a simulated agent loop this cut the log by ~78%.
@@ -203,7 +205,7 @@ The **Hugging Face export** card uploads chats to a dataset repo:
 
 **CORS.** Set `server.corsOrigins` (settings -> Server, comma-separated origins, or `*`) to allow browser clients on other hosts to call `/v1/*`; the preflight also allows the `x-api-key` and `anthropic-version` headers. The dashboard is same-origin and does not need it.
 
-**Answer cache.** Set `server.answerCacheTtlSec` (settings -> Server) to replay the stored reply for an identical non-streaming request for that many seconds; responses carry `x-ai-proxy-cache: hit|miss`. Off by default; streaming requests and failed responses are never cached. The key is the endpoint, model and request body (stream flags ignored), so any change to messages or sampling parameters is a miss.
+**Answer cache.** Set `server.answerCacheTtlSec` (settings -> Server) to replay the stored reply for an identical non-streaming request for that many seconds; responses carry `x-ai-proxy-cache: hit|miss`. Off by default; streaming requests and failed responses are never cached, and nothing is cached while `server.logConversations` is off. The key is the endpoint, model and request body (stream flags ignored), so any change to messages or sampling parameters is a miss.
 
 **Per-chat cost.** Saved conversations record the upstream usage block and an estimated USD figure (`costUsd`) from `server.pricing` (falling back to a small built-in list-price table); the Chats tab shows it in the Cost column. These are estimates at list prices, not a bill.
 

@@ -101,6 +101,8 @@ export interface ServerSettings {
   trustProxy?: boolean;
   /** Seconds an identical non-streaming answer is replayed from cache. 0 disables the cache. */
   answerCacheTtlSec?: number;
+  /** Save proxied chats to conversations.jsonl. Off means the Chats view stays empty. Default true. */
+  logConversations?: boolean;
   /** Browser origins allowed to call the API routes (CORS). Empty disables CORS headers. */
   corsOrigins?: string[];
   /** Estimated list prices used by the per-chat cost display. */

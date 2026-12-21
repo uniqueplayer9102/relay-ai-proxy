@@ -235,8 +235,11 @@ export class ProxyService {
       completeAudit("client_error", 404);
       return sendError(404, `Unknown model: ${publicModel}`, "invalid_request_error", "model_not_found");
     }
+    // No-log mode keeps chat content out of every store, including the answer
+    // cache: no cache reads and no new entries while it is off.
+    const logConversations = settings.server.logConversations !== false;
     // An identical non-streaming request can be answered from the last response.
-    const cacheTtlMs = (settings.server.answerCacheTtlSec ?? 0) * 1000;
+    const cacheTtlMs = logConversations ? (settings.server.answerCacheTtlSec ?? 0) * 1000 : 0;
     const cacheKey = cacheTtlMs > 0 && !streamingRequest && endpoint !== "embeddings"
       ? AnswerCache.key(endpoint, publicModel, requestBodyRecord)
       : undefined;
@@ -272,6 +275,7 @@ export class ProxyService {
     const conversationId = `c_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
     const conversationMessages = requestBodyRecord.messages ?? requestBodyRecord.input ?? null;
     const saveConversation = (provider: string, upstreamModel: string, status: number, response?: ConversationResponse, cost?: { tokens?: ConversationRecord["tokens"]; costUsd?: number }) => {
+      if (!logConversations) return;
       void recordConversation({
         id: conversationId,
         at: new Date().toISOString(),

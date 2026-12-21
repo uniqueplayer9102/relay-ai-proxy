@@ -615,6 +615,89 @@ test("a successful provider test re-enables its key, and key failure messages ar
   await app.close();
 });
 
+test("conversation logging off keeps the chat log empty and skips the answer cache", async () => {
+  const previous = process.env.AI_PROXY_CONVERSATIONS_FILE;
+  const file = join(temporaryDirectory, `${crypto.randomUUID()}-no-log.jsonl`);
+  process.env.AI_PROXY_CONVERSATIONS_FILE = file;
+  try {
+    const settings = configuration();
+    settings.models.demo = [settings.models.demo[0]];
+    settings.server.logConversations = false;
+    settings.server.answerCacheTtlSec = 60;
+    let calls = 0;
+    const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+      calls += 1;
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: "private-answer" } }],
+        usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 }
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    } });
+    await clearConversations();
+    const before = await app.inject({ method: "GET", url: "/admin/settings", headers: authorization });
+    const beforeRpm = before.json().usage.models.demo.rpm as number;
+    const first = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+    const second = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+    assert.equal(first.statusCode, 200);
+    assert.equal(second.statusCode, 200);
+    assert.equal(first.headers["x-ai-proxy-cache"], undefined);
+    assert.equal(second.headers["x-ai-proxy-cache"], undefined);
+    assert.equal(calls, 2, "no answer may be stored for a later replay");
+    assert.equal(await readFile(file, "utf8"), "", "nothing is appended to the chat log");
+    const listed = await app.inject({ method: "GET", url: "/admin/conversations", headers: authorization });
+    assert.equal(listed.statusCode, 200);
+    assert.equal(listed.json().total, 0);
+    assert.equal(listed.json().count, 0);
+    const snapshot = await app.inject({ method: "GET", url: "/admin/settings", headers: authorization });
+    assert.equal(snapshot.json().usage.models.demo.rpm, beforeRpm + 2, "stats still count both requests");
+    await app.close();
+  } finally {
+    if (previous === undefined) delete process.env.AI_PROXY_CONVERSATIONS_FILE;
+    else process.env.AI_PROXY_CONVERSATIONS_FILE = previous;
+  }
+});
+
+test("conversation logging on still saves a chat", async () => {
+  const previous = process.env.AI_PROXY_CONVERSATIONS_FILE;
+  const file = join(temporaryDirectory, `${crypto.randomUUID()}-log.jsonl`);
+  process.env.AI_PROXY_CONVERSATIONS_FILE = file;
+  try {
+    const settings = configuration();
+    settings.models.demo = [settings.models.demo[0]];
+    const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () =>
+      new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "saved-answer" } }] }), { status: 200, headers: { "content-type": "application/json" } }) });
+    await clearConversations();
+    const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+    assert.equal(response.statusCode, 200);
+    await waitFor(async () => {
+      const listed = await app.inject({ method: "GET", url: "/admin/conversations", headers: authorization });
+      return listed.json().total === 1;
+    });
+    const listed = await app.inject({ method: "GET", url: "/admin/conversations", headers: authorization });
+    assert.equal(listed.json().conversations[0].model, "demo");
+    assert.match(await readFile(file, "utf8"), /Hello/);
+    await app.close();
+  } finally {
+    if (previous === undefined) delete process.env.AI_PROXY_CONVERSATIONS_FILE;
+    else process.env.AI_PROXY_CONVERSATIONS_FILE = previous;
+  }
+});
+
+test("the logConversations setting parses, defaults to on, and persists", async () => {
+  const off = structuredClone(DEFAULT_SETTINGS);
+  off.server.logConversations = false;
+  assert.equal(validateSettings(off).server.logConversations, false);
+  const on = structuredClone(DEFAULT_SETTINGS);
+  on.server.logConversations = true;
+  assert.equal(validateSettings(on).server.logConversations, undefined);
+  const store = storeFor();
+  const saved = await store.update({ server: { logConversations: false } });
+  assert.equal(store.get().server.logConversations, false);
+  assert.equal(saved.server.logConversations, false);
+  await assert.rejects(() => store.update({ server: { logConversations: "no" as unknown as boolean } }), /server\.logConversations/);
+  await store.update({ server: { logConversations: true } });
+  assert.equal(store.get().server.logConversations, undefined);
+});
+
 test("key usage counts and persists across a restart", async () => {
   const path = join(temporaryDirectory, `${crypto.randomUUID()}-usage.json`);
   const first = new KeyUsageTracker(path);
@@ -1674,6 +1757,8 @@ test("the dashboard and its static assets are available", async () => {
   assert.match(dashboard.body, /id="hf-upload"/);
   assert.match(dashboard.body, /id="hf-token"/);
   assert.match(dashboard.body, /id="export-settings"/);
+  assert.match(dashboard.body, /id="server-log-conversations"/);
+  assert.match(dashboard.body, /data-server="logConversations"/);
   assert.equal(/quick start/i.test(dashboard.body), false);
   assert.equal(/gateway overview/i.test(dashboard.body), false);
   assert.match(dashboard.headers["content-security-policy"] || "", /default-src 'self'/);
@@ -1685,6 +1770,7 @@ test("the dashboard and its static assets are available", async () => {
   assert.match(script.body, /\/admin\/restart/);
   assert.match(script.body, /\/admin\/export\/huggingface/);
   assert.match(script.body, /\/admin\/settings\/export/);
+  assert.match(script.body, /server-log-conversations/);
   const styles = await app.inject({ method: "GET", url: "/admin/admin.css" });
   assert.equal(styles.statusCode, 200);
   assert.match(styles.body, /html\[data-theme="light"\]/);
@@ -3262,6 +3348,55 @@ test("the continuous proxy checker sweeps due proxies and keeps state fresh", as
     if (previousState === undefined) delete process.env.AI_PROXY_POOL_STATE;
     else process.env.AI_PROXY_POOL_STATE = previousState;
   }
+});
+
+test("the dashboard renders and saves the no-log toggle", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const vm = await import("node:vm");
+  const source = await readFile(new URL("../src/admin.js", import.meta.url), "utf8");
+  const elements = new Map<string, any>();
+  const listeners = new Map<string, Record<string, Function>>();
+  const makeElement = (id = ""): any => ({
+    hidden: false, value: "", textContent: "", innerHTML: "", dataset: {}, style: {}, checked: false, disabled: false,
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    addEventListener(type: string, handler: Function) { if (!listeners.has(id)) listeners.set(id, {}); listeners.get(id)![type] = handler; },
+    removeEventListener() {}, setAttribute() {}, getAttribute() { return null; }, closest() { return null; },
+    querySelector() { return null; }, querySelectorAll() { return []; }, appendChild() {}, remove() {}, reset() {}, focus() {},
+    insertAdjacentHTML() {}, after() {}, before() {}, matches() { return false; }
+  });
+  const memory = () => { const map = new Map<string, string>(); return { getItem: (key: string) => map.get(key) ?? null, setItem: (key: string, value: string) => { map.set(key, String(value)); }, removeItem: (key: string) => { map.delete(key); } }; };
+  const settingsPayload = {
+    revision: 1,
+    server: { host: "127.0.0.1", port: 8787, timeoutMs: 120000, hasProxyApiKey: true, logConversations: false },
+    providers: {}, models: {}, proxies: [],
+    usage: { providers: {}, models: {}, cache: { providers: {}, models: {} } }
+  };
+  const document = {
+    documentElement: { dataset: {} }, body: makeElement(), hidden: false,
+    querySelector(selector: string) { if (!selector.startsWith("#")) return null; const id = selector.slice(1); if (!elements.has(id)) elements.set(id, makeElement(id)); return elements.get(id); },
+    querySelectorAll() { return []; }, addEventListener() {}, createElement() { return makeElement(); }
+  };
+  let savedBody: any = null;
+  const fetchStub = async (url: unknown, init?: any) => {
+    const text = String(url);
+    if (init?.method === "PUT" && text.includes("/admin/settings")) savedBody = JSON.parse(init.body);
+    const body = text.includes("/admin/settings") ? settingsPayload : text.includes("/admin/conversations") ? { total: 0, conversations: [] } : {};
+    return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+  };
+  const sandbox: Record<string, unknown> = {
+    document, window: { addEventListener() {} }, sessionStorage: (() => { const s = memory(); s.setItem("relay_proxy_key", "k"); return s; })(), localStorage: memory(),
+    CSS: { escape: (value: string) => value }, location: { hash: "#settings", reload() {} }, history: { replaceState() {} },
+    navigator: { clipboard: { writeText: async () => undefined } }, fetch: fetchStub,
+    structuredClone, URL, URLSearchParams, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {}, confirm: () => true,
+    HTMLDetailsElement: class {}, console, Date, Math, JSON, Object, Array, String, Number, Boolean, Map, Set, Promise, Error, RegExp
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInContext(source, vm.createContext(sandbox), { filename: "admin.js" });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(elements.get("server-log-conversations")?.checked, false, "saved off state renders on the toggle");
+  elements.get("server-log-conversations").checked = true;
+  await listeners.get("save-settings")?.click?.();
+  assert.equal(savedBody?.server?.logConversations, true, "the toggle value is sent on save");
 });
 
 test("the dashboard never prefills the HF token, hides the clear toggle for env tokens, and surfaces 404s", async () => {

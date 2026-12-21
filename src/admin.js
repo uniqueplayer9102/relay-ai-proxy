@@ -462,6 +462,7 @@ function renderServerSettings() {
   $("#server-timeout").value = settings.server.timeoutMs;
   $("#server-rate-limit").value = settings.server.rateLimitRpm || "";
   $("#server-trust-proxy").checked = settings.server.trustProxy === true;
+  $("#server-log-conversations").checked = settings.server.logConversations !== false;
   $("#server-answer-cache").value = settings.server.answerCacheTtlSec || "";
   $("#server-cors").value = (settings.server.corsOrigins || []).join(", ");
   $("#server-reasoning").value = settings.server.reasoningEffort || "";
@@ -631,6 +632,7 @@ function collectSettings() {
       timeoutMs: Number($("#server-timeout").value),
       rateLimitRpm: Number($("#server-rate-limit").value) || 0,
       trustProxy: $("#server-trust-proxy").checked,
+      logConversations: $("#server-log-conversations").checked,
       answerCacheTtlSec: Number($("#server-answer-cache").value) || 0,
       corsOrigins: $("#server-cors").value.split(",").map(value => value.trim()).filter(Boolean),
       reasoningEffort: $("#server-reasoning").value || null

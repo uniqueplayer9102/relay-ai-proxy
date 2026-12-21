@@ -290,9 +290,11 @@
             <div class="form-grid two">
               <label class="field"><span>Client rate limit (requests per minute)</span><input id="server-rate-limit" data-server="rateLimitRpm" type="number" min="0" max="100000" step="1" placeholder="0"><small>Per client address across the proxy routes. 0 or blank turns it off.</small></label>
               <label class="toggle-row"><span>Trust X-Forwarded-For (behind a reverse proxy)</span><span class="switch"><input id="server-trust-proxy" data-server="trustProxy" type="checkbox"><span class="switch-track"></span></span></label>
+              <label class="toggle-row"><span>Save chats to the conversation log</span><span class="switch"><input id="server-log-conversations" data-server="logConversations" type="checkbox"><span class="switch-track"></span></span></label>
               <label class="field"><span>Answer cache TTL (seconds)</span><input id="server-answer-cache" data-server="answerCacheTtlSec" type="number" min="0" max="86400" step="1" placeholder="0"><small>Replays the stored reply for an identical non-streaming request for this long. 0 turns it off.</small></label>
               <label class="field"><span>CORS origins</span><input id="server-cors" data-server="corsOrigins" placeholder="https://app.example.com, *" spellcheck="false" autocomplete="off"><small>Comma-separated origins allowed to call the API from a browser. Leave blank to turn CORS headers off.</small></label>
             </div>
+            <p class="fine-print">Chat saving off keeps the Chats view and chat export empty. Stats, limits and the audit trail still update.</p>
             <div class="form-actions"><button id="export-settings" class="button secondary small" type="button">Download settings</button><span class="fine-print">Keys and tokens are left out of the file.</span></div>
           </section>
           <section class="panel settings-panel">
