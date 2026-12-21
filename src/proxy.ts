@@ -4,7 +4,7 @@ import { ActiveRequestRegistry, maskedKeyLabel } from "./active-requests.js";
 import { createAnthropicStreamTransform, fromAnthropicResponse, toAnthropicRequest } from "./anthropic.js";
 import { createOpenAiMessagesStream, estimateTokens, fromOpenAiChatCompletion, toOpenAiChatBody } from "./messages.js";
 import { recordAudit, type AuditAttempt, type AuditEntry, type AuditOutcome, type AuditTokens } from "./audit.js";
-import { KeyConcurrencyError, KeyLeaseManager, type KeyEntry, type KeyLease } from "./key-pool.js";
+import { KeyConcurrencyError, KeyLeaseManager, type KeyCapacityPool, type KeyEntry, type KeyLease } from "./key-pool.js";
 import { PluginRegistry } from "./plugins.js";
 import { createResponsesStreamTransform, fromResponsesResponse, toResponsesRequest } from "./responses.js";
 import { applyOpenAiChatReasoning, applyResponsesReasoning, ReasoningError, resolveReasoning, responseReasoningOptions, stripResponseReasoningOptions, type ReasoningOverride } from "./reasoning.js";
@@ -41,6 +41,10 @@ export interface ProxyHooks {
 
 const MAX_REQUEST_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 200;
+/** Longest time a request waits for a free concurrent slot before it gets 429. */
+const CAPACITY_WAIT_MS = 60_000;
+/** Retry-After seconds sent when a concurrent wait times out. */
+const CAPACITY_RETRY_AFTER_SECONDS = 5;
 
 export function openAiError(message: string, type: string, code?: string) {
   return { error: { message, type, ...(code ? { code } : {}) } };
@@ -145,6 +149,8 @@ interface RouteOutcome {
   aborted?: boolean;
   /** Every usable key on this route was tried (and failed) in this round. */
   exhausted?: boolean;
+  /** Every rate-usable key on this route is at its concurrent request limit. */
+  capacity?: boolean;
 }
 
 type AttemptResult =
@@ -172,7 +178,8 @@ export class ProxyService {
     private readonly hooks: ProxyHooks = {},
     private readonly plugins: PluginRegistry = new PluginRegistry(),
     private readonly leases: KeyLeaseManager = new KeyLeaseManager(),
-    private readonly usage: KeyUsageTracker = new KeyUsageTracker()
+    private readonly usage: KeyUsageTracker = new KeyUsageTracker(),
+    private readonly capacityWaitMs: number = CAPACITY_WAIT_MS
   ) {}
 
   close(): void {
@@ -341,29 +348,65 @@ export class ProxyService {
     let lastClientError: ClientError | undefined;
     let limitReached = false;
     let retryAfterSeconds: number | undefined;
-
-    for (let round = 0; round < MAX_REQUEST_ATTEMPTS; round += 1) {
-      for (const route of candidates) {
-        const outcome = await this.tryRoute(ctx, route, round, rejectedKeys);
-        if (outcome.aborted) return undefined;
-        if (outcome.reply) return outcome.reply;
-        if (outcome.limitReached) limitReached = true;
-        if (outcome.retryAfterSeconds !== undefined) {
-          retryAfterSeconds = retryAfterSeconds === undefined
-            ? outcome.retryAfterSeconds
-            : Math.min(retryAfterSeconds, outcome.retryAfterSeconds);
+    // Aborts a concurrent-limit wait when the client leaves or the server shuts down.
+    const waitAbort = new AbortController();
+    this.activeRequests.add(waitAbort);
+    const onWaitClientGone = (): void => { waitAbort.abort(new Error("Client disconnected.")); };
+    request.raw.once("aborted", onWaitClientGone);
+    reply.raw.once("close", onWaitClientGone);
+    let capacityWaitDeadline: number | undefined;
+    let round = 0;
+    try {
+      while (round < MAX_REQUEST_ATTEMPTS) {
+        let capacity = false;
+        for (const route of candidates) {
+          const outcome = await this.tryRoute(ctx, route, round, rejectedKeys);
+          if (outcome.aborted) return undefined;
+          if (outcome.reply) return outcome.reply;
+          if (outcome.limitReached) limitReached = true;
+          if (outcome.capacity) capacity = true;
+          if (outcome.retryAfterSeconds !== undefined) {
+            retryAfterSeconds = retryAfterSeconds === undefined
+              ? outcome.retryAfterSeconds
+              : Math.min(retryAfterSeconds, outcome.retryAfterSeconds);
+          }
+          if (outcome.clientError) {
+            // A non-retryable upstream error is returned after every key on this route has been tried.
+            lastClientError = outcome.clientError;
+            break;
+          }
         }
-        if (outcome.clientError) {
-          // A non-retryable upstream error is returned after every key on this route has been tried.
-          lastClientError = outcome.clientError;
-          break;
+        if (lastClientError) break;
+        // Wait only when the concurrent limit is the only reason no key is usable.
+        // Rate limits, disabled keys and hard cooldowns still return 429 at once.
+        if (capacity && !limitReached && retryAfterSeconds === undefined) {
+          const pools = this.capacityPools(candidates, settings, rejectedKeys);
+          if (pools.length) {
+            if (capacityWaitDeadline === undefined) capacityWaitDeadline = Date.now() + this.capacityWaitMs;
+            const remaining = capacityWaitDeadline - Date.now();
+            let waited: "capacity" | "timeout";
+            try {
+              waited = await this.leases.waitForCapacity(pools, { timeoutMs: remaining, signal: waitAbort.signal });
+            } catch {
+              // Client disconnected or the server is shutting down.
+              return undefined;
+            }
+            if (waited === "capacity") continue;
+            completeAudit("key_limits", 429);
+            reply.header("retry-after", String(CAPACITY_RETRY_AFTER_SECONDS));
+            return sendError(429, "All API keys for this model reached their rate limits.", "rate_limit_error", "key_limits_reached");
+          }
         }
+        if (round === MAX_REQUEST_ATTEMPTS - 1) break;
+        if (!this.hasRetryCandidate(candidates, settings, rejectedKeys)) break;
+        await new Promise((resolve) => setTimeout(resolve, RETRY_BASE_DELAY_MS * 2 ** round));
+        if (request.raw.aborted || reply.raw.destroyed) return undefined;
+        round += 1;
       }
-      if (lastClientError) break;
-      if (round === MAX_REQUEST_ATTEMPTS - 1) break;
-      if (!this.hasRetryCandidate(candidates, settings, rejectedKeys)) break;
-      await new Promise((resolve) => setTimeout(resolve, RETRY_BASE_DELAY_MS * 2 ** round));
-      if (request.raw.aborted || reply.raw.destroyed) return undefined;
+    } finally {
+      this.activeRequests.delete(waitAbort);
+      request.raw.off("aborted", onWaitClientGone);
+      reply.raw.off("close", onWaitClientGone);
     }
 
     if (lastClientError) {
@@ -431,6 +474,7 @@ export class ProxyService {
     const keys = enabledKeyEntries(providerConfig);
     const attemptedKeys = new Set(rejectedKeys.get(route));
     let limitReached = false;
+    let capacity = false;
     let clientError: ClientError | undefined;
     let retryAfterSeconds: number | undefined;
 
@@ -474,8 +518,8 @@ export class ProxyService {
       if (result.kind === "aborted") return { aborted: true };
       if (result.kind === "handoff") return { reply: result.reply, limitReached };
       if (result.kind === "capacity") {
-        // Every usable key is at its concurrent limit. Do not exceed it; report the limit.
-        limitReached = true;
+        // Every usable key is at its concurrent limit. The caller may wait for a slot.
+        capacity = true;
         break;
       }
       if (result.clientError) clientError = result.clientError;
@@ -485,7 +529,31 @@ export class ProxyService {
           : Math.min(retryAfterSeconds, result.retryAfterSeconds);
       }
     }
-    return { clientError, limitReached, retryAfterSeconds };
+    return { clientError, limitReached, retryAfterSeconds, capacity };
+  }
+
+  /** Keys that a concurrent-limit wait may lease from, across all candidate routes. */
+  private capacityPools(
+    candidates: RouteSettings[],
+    settings: Settings,
+    rejectedKeys: Map<RouteSettings, Set<number>>
+  ): KeyCapacityPool[] {
+    const pools: KeyCapacityPool[] = [];
+    for (const route of candidates) {
+      const providerConfig = settings.providers[route.provider];
+      const attempted = rejectedKeys.get(route);
+      const entries: KeyEntry[] = [];
+      for (const entry of enabledKeyEntries(providerConfig)) {
+        if (attempted?.has(entry.index)) continue;
+        const limits = resolveKeyLimits(providerConfig.limits, route.limits, providerConfig.keyLimits?.[entry.key]);
+        if (!this.usage.canUse(route.provider, entry.key, limits)) continue;
+        if (this.leases.isHardCooled(route.provider, entry.key)) continue;
+        if (!limits.concurrent || limits.concurrent <= 0) continue;
+        entries.push({ ...entry, concurrentLimit: limits.concurrent });
+      }
+      if (entries.length) pools.push({ provider: route.provider, entries });
+    }
+    return pools;
   }
 
   /** One upstream request attempt on one leased key, including its stream/response handoff. */

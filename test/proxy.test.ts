@@ -841,7 +841,26 @@ test("key leasing skips a key at its concurrent limit and rejects when every slo
   assert.equal(leases.active("provider"), 0);
 });
 
-test("a full concurrent pool returns 429 and the slot frees after a success", async () => {
+test("waiting for capacity wakes on release and times out when nothing frees", async () => {
+  const leases = new KeyLeaseManager();
+  const entries = [{ key: "key-a", index: 0, concurrentLimit: 1 }];
+  const first = await leases.acquire("provider", entries);
+  let woken = false;
+  const waiting = leases.waitForCapacity([{ provider: "provider", entries }], { timeoutMs: 1_000 }).then((result) => {
+    woken = true;
+    return result;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(woken, false, "the wait does not resolve while the slot is full");
+  first.release();
+  assert.equal(await waiting, "capacity");
+  const second = await leases.acquire("provider", entries);
+  const timeout = await leases.waitForCapacity([{ provider: "provider", entries }], { timeoutMs: 20 });
+  assert.equal(timeout, "timeout");
+  second.release();
+});
+
+test("a request waits for a free concurrent slot and then succeeds", async () => {
   const settings = configuration();
   settings.models.demo = [settings.models.demo[0]];
   settings.providers.unorouter.apiKey = "only-key";
@@ -857,15 +876,81 @@ test("a full concurrent pool returns 429 and the slot frees after a success", as
   } });
   const firstPromise = app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
   await waitFor(async () => calls === 1);
-  const busy = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
-  assert.equal(busy.statusCode, 429);
-  assert.equal(busy.json().error.code, "key_limits_reached");
-  assert.equal(calls, 1, "the request over the cap never reaches the upstream");
+  let secondSettled = false;
+  const secondPromise = app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() })
+    .finally(() => { secondSettled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(secondSettled, false, "the request waits instead of failing right away");
+  assert.equal(calls, 1, "the waiting request does not reach the upstream while the slot is full");
+  openGate?.();
+  const [first, second] = await Promise.all([firstPromise, secondPromise]);
+  assert.equal(first.statusCode, 200);
+  assert.equal(second.statusCode, 200, "the waiting request gets the freed slot");
+  assert.equal(calls, 2);
+  await app.close();
+});
+
+test("a concurrent wait that times out returns 429 with Retry-After", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.providers.unorouter.apiKey = "only-key";
+  settings.providers.unorouter.apiKeys = ["only-key"];
+  settings.providers.unorouter.keyLimits = { "only-key": { concurrent: 1 } };
+  let openGate: (() => void) | undefined;
+  let calls = 0;
+  const gate = new Promise<void>((resolve) => { openGate = resolve; });
+  const app = await buildApp(storeFor(settings), { logger: false, capacityWaitMs: 150, fetchImpl: async () => {
+    calls += 1;
+    await gate;
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const firstPromise = app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  await waitFor(async () => calls === 1);
+  const startedAt = Date.now();
+  const waited = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(waited.statusCode, 429);
+  assert.equal(waited.json().error.code, "key_limits_reached");
+  assert.equal(waited.headers["retry-after"], "5");
+  assert.ok(Date.now() - startedAt >= 100, "the request waited before it failed");
+  openGate?.();
+  assert.equal((await firstPromise).statusCode, 200);
+  await app.close();
+});
+
+test("a client abort during a concurrent wait stops the wait without an upstream call", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.providers.unorouter.apiKey = "only-key";
+  settings.providers.unorouter.apiKeys = ["only-key"];
+  settings.providers.unorouter.keyLimits = { "only-key": { concurrent: 1 } };
+  let calls = 0;
+  let openGate: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { openGate = resolve; });
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+    calls += 1;
+    await gate;
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  const address = app.server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  const url = `http://127.0.0.1:${port}/v1/chat/completions`;
+  const headers = { authorization: "Bearer test-proxy-key", "content-type": "application/json" };
+  const firstPromise = fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody()) });
+  await waitFor(async () => calls === 1);
+  const client = new AbortController();
+  const waiting = fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody()), signal: client.signal }).catch(() => undefined);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  client.abort();
+  await waiting;
+  assert.equal(calls, 1, "the aborted request never reaches the upstream");
   openGate?.();
   const first = await firstPromise;
-  assert.equal(first.statusCode, 200);
-  const next = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
-  assert.equal(next.statusCode, 200, "the slot is free after the response ends");
+  assert.equal(first.status, 200);
+  await first.text();
+  const next = await fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody()) });
+  assert.equal(next.status, 200, "the proxy keeps serving after an aborted wait");
+  await next.text();
   await app.close();
 });
 
@@ -910,18 +995,18 @@ test("a streaming request holds its concurrent slot until the stream ends", asyn
   const headers = { authorization: "Bearer test-proxy-key", "content-type": "application/json" };
   const firstPromise = fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody(true)) });
   await waitFor(async () => calls === 1 && Boolean(streamController));
-  const busy = await fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody()) });
-  assert.equal(busy.status, 429, "the stream still holds the only slot");
-  await busy.text();
+  const busyPromise = fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody()) });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(calls, 1, "the stream still holds the only slot, so the next request waits");
   const encoder = new TextEncoder();
   streamController?.enqueue(encoder.encode("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"));
   streamController?.close();
   const first = await firstPromise;
   assert.equal(first.status, 200);
   await first.text();
-  const next = await fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody()) });
-  assert.equal(next.status, 200, "the slot is free after the stream ends");
-  await next.text();
+  const busy = await busyPromise;
+  assert.equal(busy.status, 200, "the waiting request gets the slot after the stream ends");
+  await busy.text();
   await app.close();
 });
 

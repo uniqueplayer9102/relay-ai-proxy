@@ -19,6 +19,12 @@ export interface KeyLease extends KeyEntry {
   release: () => void;
 }
 
+/** One provider's keys that a waiting request may lease from. */
+export interface KeyCapacityPool {
+  provider: string;
+  entries: KeyEntry[];
+}
+
 /** Used share of the key's per-minute limit; the pool baseline divides unlimited keys. */
 function share(entry: KeyEntry, baseline: number): number {
   const requests = entry.used ?? 0;
@@ -48,7 +54,8 @@ interface CooldownEntry {
  *
  * A key at its concurrent request limit is removed before ranking, so the
  * usage-balanced picker cannot exceed it. If every key is at its limit, the
- * lease rejects with KeyConcurrencyError instead of making the request wait.
+ * lease rejects with KeyConcurrencyError; the caller can then wait with
+ * waitForCapacity() instead of failing the request.
  * If no key has a concurrent limit, a busy pool still assigns the least-used
  * key, as before.
  */
@@ -56,6 +63,56 @@ export class KeyLeaseManager {
   private readonly inUse = new Map<string, Map<string, number>>();
   private readonly lastUsed = new Map<string, Map<string, number>>();
   private readonly cooled = new Map<string, Map<string, CooldownEntry>>();
+  /** Called on every release so a waiting request can wake and re-check limits. */
+  private readonly wakers = new Set<() => void>();
+
+  private notifyRelease(): void {
+    for (const wake of [...this.wakers]) wake();
+  }
+
+  /**
+   * Resolve "capacity" once any key of the given pools has a free slot, or
+   * "timeout" after timeoutMs. Wakes on release, so there is no polling.
+   * The caller must re-check the key state and lease again after a wake.
+   */
+  waitForCapacity(
+    pools: KeyCapacityPool[],
+    options: { timeoutMs: number; signal?: AbortSignal }
+  ): Promise<"capacity" | "timeout"> {
+    const hasRoom = (): boolean => pools.some((pool) => {
+      const counts = this.inUse.get(pool.provider);
+      return pool.entries.some((entry) => this.hasCapacity(pool.provider, entry, counts));
+    });
+    if (hasRoom()) return Promise.resolve("capacity");
+    if (!(options.timeoutMs > 0)) return Promise.resolve("timeout");
+    if (options.signal?.aborted) return Promise.reject(options.signal.reason ?? new Error("Request aborted."));
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (value: "capacity" | "timeout"): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.wakers.delete(wake);
+        options.signal?.removeEventListener("abort", onAbort);
+        resolve(value);
+      };
+      const wake = (): void => {
+        if (hasRoom()) finish("capacity");
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.wakers.delete(wake);
+        options.signal?.removeEventListener("abort", onAbort);
+        reject(options.signal?.reason ?? new Error("Request aborted."));
+      };
+      const timer = setTimeout(() => finish("timeout"), options.timeoutMs);
+      timer.unref?.();
+      this.wakers.add(wake);
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
 
   /**
    * Park a key until now + ms (e.g. allowance exhausted upstream).
@@ -144,6 +201,7 @@ export class KeyLeaseManager {
         const current = counts.get(chosen.key) ?? 1;
         if (current <= 1) counts.delete(chosen.key);
         else counts.set(chosen.key, current - 1);
+        this.notifyRelease();
       }
     });
   }

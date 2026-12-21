@@ -63,6 +63,8 @@ export interface AppOptions {
   rollRoot?: () => string;
   /** Disable automatic batch roll-ups to Hugging Face, mainly for tests. */
   autoRoll?: boolean;
+  /** Override the maximum wait for a free concurrent key slot, mainly for tests. */
+  capacityWaitMs?: number;
 }
 
 export interface DisabledKeySummary {
@@ -232,7 +234,7 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
         poolSize: keys
       });
     }
-  }, plugins, leases, usage);
+  }, plugins, leases, usage, options.capacityWaitMs);
 
   function enabledKeyCount(provider: string): number {
     const settings = store.get();
