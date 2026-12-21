@@ -1943,6 +1943,8 @@ test("the dashboard and its static assets are available", async () => {
   assert.match(script.body, /modelReasoning/);
   assert.match(script.body, /KEY_LIMIT_KINDS/);
   assert.match(script.body, /data-key-limit/);
+  assert.match(dashboard.body, /id="toggle-error-groups"/);
+  assert.match(script.body, /groupErrorsByProvider/);
   const styles = await app.inject({ method: "GET", url: "/admin/admin.css" });
   assert.equal(styles.statusCode, 200);
   assert.match(styles.body, /html\[data-theme="light"\]/);
@@ -3661,6 +3663,72 @@ test("the dashboard renders and saves the no-log toggle", async () => {
   elements.get("server-log-conversations").checked = true;
   await listeners.get("save-settings")?.click?.();
   assert.equal(savedBody?.server?.logConversations, true, "the toggle value is sent on save");
+});
+
+test("the errors view groups rows by provider with counts and an empty state", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const vm = await import("node:vm");
+  const source = await readFile(new URL("../src/admin.js", import.meta.url), "utf8");
+  const elements = new Map<string, any>();
+  const makeElement = (id = ""): any => ({
+    hidden: false, value: "", textContent: "", innerHTML: "", dataset: {}, style: {}, checked: false, disabled: false,
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    addEventListener() {}, removeEventListener() {}, setAttribute() {}, getAttribute() { return null; }, closest() { return null; },
+    querySelector() { return null; }, querySelectorAll() { return []; }, appendChild() {}, remove() {}, reset() {}, focus() {},
+    insertAdjacentHTML() {}, after() {}, before() {}, matches() { return false; }
+  });
+  const memory = () => { const map = new Map<string, string>(); return { getItem: (key: string) => map.get(key) ?? null, setItem: (key: string, value: string) => { map.set(key, String(value)); }, removeItem: (key: string) => { map.delete(key); } }; };
+  const settingsPayload = {
+    revision: 1,
+    server: { host: "127.0.0.1", port: 8787, timeoutMs: 120000, hasProxyApiKey: true },
+    providers: {}, models: {}, proxies: [],
+    usage: { providers: {}, models: {}, cache: { providers: {}, models: {} } }
+  };
+  const document = {
+    documentElement: { dataset: {} }, body: makeElement(), hidden: false,
+    querySelector(selector: string) { if (!selector.startsWith("#")) return null; const id = selector.slice(1); if (!elements.has(id)) elements.set(id, makeElement(id)); return elements.get(id); },
+    querySelectorAll() { return []; }, addEventListener() {}, createElement() { return makeElement(); }
+  };
+  const fetchStub = async (url: unknown) => {
+    const text = String(url);
+    const body = text.includes("/admin/settings") ? settingsPayload
+      : text.includes("/admin/errors") ? { data: [] }
+      : text.includes("/admin/conversations") ? { total: 0, conversations: [] } : {};
+    return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+  };
+  const sandbox: Record<string, unknown> = {
+    document, window: { addEventListener() {} }, sessionStorage: (() => { const s = memory(); s.setItem("relay_proxy_key", "k"); return s; })(), localStorage: memory(),
+    CSS: { escape: (value: string) => value }, location: { hash: "#errors", reload() {} }, history: { replaceState() {} },
+    navigator: { clipboard: { writeText: async () => undefined } }, fetch: fetchStub,
+    structuredClone, URL, URLSearchParams, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {}, confirm: () => true,
+    HTMLDetailsElement: class {}, console, Date, Math, JSON, Object, Array, String, Number, Boolean, Map, Set, Promise, Error, RegExp, TextEncoder
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInContext(source, vm.createContext(sandbox), { filename: "admin.js" });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const groupErrors = sandbox.groupErrorsByProvider as (errors: unknown[]) => Array<{ provider: string; errors: Array<{ message: string }> }>;
+  const errorGroupsHtml = sandbox.errorGroupsHtml as (errors: unknown[], collapsed?: Set<string>) => string;
+  const errors = [
+    { status: 500, provider: "alpha", message: "alpha one", timestamp: "2026-01-01T00:00:03Z", model: "m1", path: "/v1/chat/completions" },
+    { status: 429, provider: "beta", message: "beta one", timestamp: "2026-01-01T00:00:02Z" },
+    { status: 0, message: "no provider", timestamp: "2026-01-01T00:00:01Z" },
+    { status: 502, provider: "alpha", message: "alpha two", timestamp: "2026-01-01T00:00:00Z" }
+  ];
+  const groups = groupErrors(errors);
+  // The vm context has its own Array prototype, so compare plain JSON copies.
+  assert.deepEqual(JSON.parse(JSON.stringify(groups.map(group => [group.provider, group.errors.length]))), [["alpha", 2], ["beta", 1], ["proxy", 1]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(groups[0].errors.map(error => error.message))), ["alpha one", "alpha two"], "newest error stays first in a group");
+  const html = errorGroupsHtml(errors, new Set(["beta"]));
+  assert.match(html, /error-group-count">2 errors</);
+  assert.match(html, /error-group-count">1 error</);
+  assert.match(html, /aria-expanded="false"[^>]*data-error-provider="beta"/);
+  assert.match(html, /data-error-provider="proxy"/);
+  assert.match(html, /role="button"/);
+  assert.match(html, /log-model mono dim/);
+  assert.match(errorGroupsHtml([errors[1]], new Set()), /error-group-count">1 error</);
+  const empty = errorGroupsHtml([], new Set());
+  assert.match(empty, /No errors logged\./);
+  assert.equal(empty.includes("error-group"), false);
 });
 
 test("the dashboard never prefills the HF token, hides the clear toggle for env tokens, and surfaces 404s", async () => {

@@ -778,17 +778,97 @@ async function testProvider(name, button) {
   }
 }
 
+const COLLAPSED_ERROR_GROUPS_KEY = "relay_collapsed_error_groups";
+
+function errorProviderName(error) {
+  return error && typeof error.provider === "string" && error.provider.trim() ? error.provider : "proxy";
+}
+
+/** Group newest-first errors by provider. Group order follows the newest error in each group. */
+function groupErrorsByProvider(errors) {
+  const groups = new Map();
+  for (const error of Array.isArray(errors) ? errors : []) {
+    const provider = errorProviderName(error);
+    const group = groups.get(provider);
+    if (group) group.errors.push(error);
+    else groups.set(provider, { provider, errors: [error] });
+  }
+  return [...groups.values()];
+}
+
+function loadCollapsedErrorGroups() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(COLLAPSED_ERROR_GROUPS_KEY) || "[]");
+    return new Set(Array.isArray(parsed) ? parsed.filter(name => typeof name === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsedErrorGroups(names) {
+  try { localStorage.setItem(COLLAPSED_ERROR_GROUPS_KEY, JSON.stringify([...names].sort())); } catch { /* storage can be blocked */ }
+}
+
+function errorRowHtml(error) {
+  const status = Number(error.status) || 0;
+  const cls = status === 0 || status >= 500 ? "bad" : "warn";
+  const target = [error.model, error.path].filter(Boolean).join(" · ");
+  return `<div class="data-row log-row"><span class="status-code ${cls}">${status || "ERR"}</span><span class="dim">${escapeHtml(errorProviderName(error))}</span><span class="log-model mono dim" title="${escapeHtml(target)}">${escapeHtml(target || "—")}</span><span class="message" title="${escapeHtml(error.message)}">${escapeHtml(error.message)}</span><span class="num when">${escapeHtml(new Date(error.timestamp).toLocaleTimeString())}</span></div>`;
+}
+
+function errorGroupHtml(group, collapsed) {
+  const count = group.errors.length;
+  const id = `error-group-${safeId(group.provider)}`;
+  return `<section class="error-group${collapsed ? " collapsed" : ""}" data-error-group="${escapeHtml(group.provider)}">
+    <button class="error-group-head" type="button" role="button" aria-expanded="${collapsed ? "false" : "true"}" aria-controls="${id}" data-error-provider="${escapeHtml(group.provider)}"><span class="error-chevron" aria-hidden="true">›</span><span class="error-group-name">${escapeHtml(group.provider)}</span><span class="error-group-count">${count} error${count === 1 ? "" : "s"}</span></button>
+    <div class="error-group-rows" id="${id}" ${collapsed ? "hidden" : ""}>${group.errors.map(errorRowHtml).join("")}</div>
+  </section>`;
+}
+
+function errorGroupsHtml(errors, collapsedNames = new Set()) {
+  const groups = groupErrorsByProvider(errors);
+  if (!groups.length) return `<div class="data-empty">No errors logged.</div>`;
+  return groups.map(group => errorGroupHtml(group, collapsedNames.has(group.provider))).join("");
+}
+
+function setErrorGroupCollapsed(group, collapsed) {
+  const head = $(".error-group-head", group);
+  const rows = $(".error-group-rows", group);
+  group.classList.toggle("collapsed", collapsed);
+  if (head) head.setAttribute("aria-expanded", String(!collapsed));
+  if (rows) rows.hidden = collapsed;
+}
+
+function collapsedErrorGroupNames() {
+  const names = new Set();
+  for (const group of $$(".error-group")) {
+    if (!group.classList.contains("collapsed")) continue;
+    const provider = $(".error-group-head", group)?.dataset.errorProvider;
+    if (provider) names.add(provider);
+  }
+  return names;
+}
+
+function updateErrorGroupToggle() {
+  const button = $("#toggle-error-groups");
+  if (!button) return;
+  const heads = $$(".error-group-head");
+  button.hidden = heads.length === 0;
+  const allCollapsed = heads.length > 0 && heads.every(head => head.getAttribute("aria-expanded") === "false");
+  button.textContent = allCollapsed ? "Expand all" : "Collapse all";
+}
+
+function renderErrorGroups(errors) {
+  $("#errors-list").innerHTML = errorGroupsHtml(errors, loadCollapsedErrorGroups());
+  updateErrorGroupToggle();
+}
+
 async function loadErrors() {
   const list = $("#errors-list");
   list.innerHTML = `<div class="data-empty">Loading errors…</div>`;
   try {
     const result = await api("/admin/errors?limit=200");
-    list.innerHTML = result.data.length ? result.data.map(error => {
-      const status = Number(error.status) || 0;
-      const cls = status === 0 || status >= 500 ? "bad" : "warn";
-      const target = [error.model, error.path].filter(Boolean).join(" · ");
-      return `<div class="data-row log-row"><span class="status-code ${cls}">${status || "ERR"}</span><span class="dim">${escapeHtml(error.provider || "proxy")}</span><span class="log-model mono dim" title="${escapeHtml(target)}">${escapeHtml(target || "—")}</span><span class="message" title="${escapeHtml(error.message)}">${escapeHtml(error.message)}</span><span class="num when">${escapeHtml(new Date(error.timestamp).toLocaleTimeString())}</span></div>`;
-    }).join("") : `<div class="data-empty">No errors logged.</div>`;
+    renderErrorGroups(result.data);
   } catch (error) {
     list.innerHTML = `<div class="data-empty">Could not load errors: ${escapeHtml(error.message)}</div>`;
   }
@@ -910,6 +990,32 @@ $("#clear-chats")?.addEventListener("click", async () => {
   } catch (error) {
     toast(error.message, "error");
   }
+});
+
+$("#errors-list").addEventListener("click", event => {
+  const head = event.target.closest(".error-group-head");
+  if (!head) return;
+  const group = head.closest(".error-group");
+  if (!group) return;
+  setErrorGroupCollapsed(group, head.getAttribute("aria-expanded") !== "false");
+  saveCollapsedErrorGroups(collapsedErrorGroupNames());
+  updateErrorGroupToggle();
+});
+
+$("#toggle-error-groups")?.addEventListener("click", () => {
+  const heads = $$(".error-group-head");
+  const collapse = heads.some(head => head.getAttribute("aria-expanded") !== "false");
+  const names = new Set();
+  for (const head of heads) {
+    const group = head.closest(".error-group");
+    if (group) setErrorGroupCollapsed(group, collapse);
+    if (collapse) {
+      const provider = head.dataset.errorProvider;
+      if (provider) names.add(provider);
+    }
+  }
+  saveCollapsedErrorGroups(names);
+  updateErrorGroupToggle();
 });
 
 $("#refresh-errors").addEventListener("click", loadErrors);
