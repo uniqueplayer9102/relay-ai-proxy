@@ -11,7 +11,7 @@ import { clearConversations, flushConversationWrites, getConversation as getConv
 import { ErrorLog } from "../src/error-log.js";
 import { exportTempRoot, HuggingFaceExporter } from "../src/hf-export.js";
 import { HubClient } from "../src/hfnode.js";
-import { KeyLeaseManager } from "../src/key-pool.js";
+import { KeyConcurrencyError, KeyLeaseManager } from "../src/key-pool.js";
 import { KeyUsageTracker, resolveKeyLimits } from "../src/key-usage.js";
 import { loadPlugins, PluginRegistry } from "../src/plugins.js";
 import { createResponsesStreamTransform } from "../src/responses.js";
@@ -788,6 +788,174 @@ test("all keys at a limit return 429 without an upstream call", async () => {
   assert.equal(response.statusCode, 429);
   assert.equal(response.json().error.code, "key_limits_reached");
   assert.equal(calls, 0);
+  await app.close();
+});
+
+test("per-key concurrent limits save, validate, and clear with 0", async () => {
+  const settings = configuration();
+  settings.providers.unorouter.apiKey = "key-a";
+  settings.providers.unorouter.apiKeys = ["key-a", "key-b"];
+  const store = storeFor(settings);
+  const app = await buildApp(store, { logger: false });
+  const saved = await app.inject({ method: "PUT", url: "/admin/settings", headers: authorization, payload: {
+    revision: 1,
+    providers: { unorouter: { keyLimitChanges: { 0: { concurrent: 2, rpm: 5 } } } }
+  } });
+  assert.equal(saved.statusCode, 200);
+  assert.deepEqual(store.get().providers.unorouter.keyLimits, { "key-a": { rpm: 5, concurrent: 2 } });
+  assert.deepEqual(saved.json().providers.unorouter.keyStates[0].limits, { rpm: 5, concurrent: 2 });
+  await store.update({ providers: { unorouter: { keyLimitChanges: { 0: { concurrent: 0 } } } } });
+  assert.equal(store.get().providers.unorouter.keyLimits, undefined, "0 stores no concurrent limit");
+  const zero = configuration();
+  zero.providers.unorouter.keyLimits = { "unorouter-secret": { concurrent: 0 } };
+  assert.equal(validateSettings(zero).providers.unorouter.keyLimits, undefined);
+  await assert.rejects(
+    store.update({ providers: { unorouter: { keyLimitChanges: { 0: { concurrent: -1 } } } } }),
+    /concurrent/
+  );
+  await assert.rejects(
+    store.update({ providers: { unorouter: { keyLimitChanges: { 0: { concurrent: 1.5 } } } } }),
+    /concurrent/
+  );
+  await app.close();
+});
+
+test("key leasing skips a key at its concurrent limit and rejects when every slot is used", async () => {
+  const leases = new KeyLeaseManager();
+  const entries = [
+    { key: "key-a", index: 0, concurrentLimit: 1 },
+    { key: "key-b", index: 1, concurrentLimit: 1 }
+  ];
+  const first = await leases.acquire("provider", entries);
+  assert.equal(first.key, "key-a");
+  const second = await leases.acquire("provider", entries);
+  assert.equal(second.key, "key-b", "the key at its cap is skipped");
+  await assert.rejects(leases.acquire("provider", entries), KeyConcurrencyError);
+  assert.equal(leases.active("provider"), 2);
+  first.release();
+  const third = await leases.acquire("provider", entries);
+  assert.equal(third.key, "key-a", "a released slot can be leased again");
+  second.release();
+  third.release();
+  assert.equal(leases.active("provider"), 0);
+});
+
+test("a full concurrent pool returns 429 and the slot frees after a success", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.providers.unorouter.apiKey = "only-key";
+  settings.providers.unorouter.apiKeys = ["only-key"];
+  settings.providers.unorouter.keyLimits = { "only-key": { concurrent: 1 } };
+  let calls = 0;
+  let openGate: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { openGate = resolve; });
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+    calls += 1;
+    await gate;
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const firstPromise = app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  await waitFor(async () => calls === 1);
+  const busy = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(busy.statusCode, 429);
+  assert.equal(busy.json().error.code, "key_limits_reached");
+  assert.equal(calls, 1, "the request over the cap never reaches the upstream");
+  openGate?.();
+  const first = await firstPromise;
+  assert.equal(first.statusCode, 200);
+  const next = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(next.statusCode, 200, "the slot is free after the response ends");
+  await app.close();
+});
+
+test("a concurrent slot is released after an upstream error", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.providers.unorouter.apiKey = "only-key";
+  settings.providers.unorouter.apiKeys = ["only-key"];
+  settings.providers.unorouter.keyLimits = { "only-key": { concurrent: 1 } };
+  let failing = true;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+    if (failing) throw new Error("network down");
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const failed = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(failed.statusCode, 502);
+  failing = false;
+  const next = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(next.statusCode, 200, "the slot is free after failed attempts");
+  await app.close();
+});
+
+test("a streaming request holds its concurrent slot until the stream ends", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.providers.unorouter.apiKey = "only-key";
+  settings.providers.unorouter.apiKeys = ["only-key"];
+  settings.providers.unorouter.keyLimits = { "only-key": { concurrent: 1 } };
+  let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let calls = 0;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async (_input, init) => {
+    calls += 1;
+    const requestBody = JSON.parse(String(init?.body));
+    if (requestBody.stream !== true) return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    const body = new ReadableStream<Uint8Array>({ start(controller) { streamController = controller; } });
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  } });
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  const address = app.server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  const url = `http://127.0.0.1:${port}/v1/chat/completions`;
+  const headers = { authorization: "Bearer test-proxy-key", "content-type": "application/json" };
+  const firstPromise = fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody(true)) });
+  await waitFor(async () => calls === 1 && Boolean(streamController));
+  const busy = await fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody()) });
+  assert.equal(busy.status, 429, "the stream still holds the only slot");
+  await busy.text();
+  const encoder = new TextEncoder();
+  streamController?.enqueue(encoder.encode("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"));
+  streamController?.close();
+  const first = await firstPromise;
+  assert.equal(first.status, 200);
+  await first.text();
+  const next = await fetch(url, { method: "POST", headers, body: JSON.stringify(chatBody()) });
+  assert.equal(next.status, 200, "the slot is free after the stream ends");
+  await next.text();
+  await app.close();
+});
+
+test("a concurrent slot is released when the client disconnects", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  settings.providers.unorouter.apiKey = "only-key";
+  settings.providers.unorouter.apiKeys = ["only-key"];
+  settings.providers.unorouter.keyLimits = { "only-key": { concurrent: 1 } };
+  let blocked = true;
+  let started = false;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: (_input, init) => {
+    started = true;
+    if (!blocked) return Promise.resolve(new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+  } });
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  const address = app.server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  const client = new AbortController();
+  const pending = fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: "POST",
+    headers: { authorization: "Bearer test-proxy-key", "content-type": "application/json" },
+    body: JSON.stringify(chatBody()),
+    signal: client.signal
+  }).catch(() => undefined);
+  await waitFor(async () => started);
+  client.abort();
+  await pending;
+  blocked = false;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const next = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(next.statusCode, 200, "the slot is free after the client disconnects");
   await app.close();
 });
 
@@ -1773,6 +1941,8 @@ test("the dashboard and its static assets are available", async () => {
   assert.match(script.body, /server-log-conversations/);
   assert.match(script.body, /model-reasoning/);
   assert.match(script.body, /modelReasoning/);
+  assert.match(script.body, /KEY_LIMIT_KINDS/);
+  assert.match(script.body, /data-key-limit/);
   const styles = await app.inject({ method: "GET", url: "/admin/admin.css" });
   assert.equal(styles.statusCode, 200);
   assert.match(styles.body, /html\[data-theme="light"\]/);

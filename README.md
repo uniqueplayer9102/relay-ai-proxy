@@ -17,7 +17,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full request lifecycle, subsystem
 - **Model-aware routing.** A public model name maps to an ordered list of provider/model routes.
 - **Automatic failover.** Network errors, timeouts, auth failures, rate limits, unavailable models, and upstream 5xx responses move to the next key or provider.
 - **Key leasing.** Each in-flight response leases one provider key and releases it when the response or stream finishes. The key with the smallest share of its per-minute limit is picked first, so a key that just served is skipped until the others catch up. The in-flight count breaks ties.
-- **Per-key limits.** RPM, RPD and TPD can be set per key, per route, and per provider. Keys at their limit are skipped before the upstream call.
+- **Per-key limits.** RPM, RPD and TPD can be set per key, per route, and per provider. Keys at their limit are skipped before the upstream call. Each key can also set a max concurrent requests value; a key at that cap is skipped until an in-flight request finishes.
 - **Key health.** A key that fails authentication is disabled and kept out of the pool. A provider with one bad key in a working pool shows a warning instead of going offline.
 - **Provider adapters.** OpenAI-compatible passthrough, Anthropic Messages translation, Responses-to-Chat translation, and Cloudflare Workers AI.
 - **Streaming.** SSE passthrough, translated SSE for Anthropic and Responses-backed chat, and automatic continuation when a passthrough stream is cut mid-content.
@@ -132,7 +132,7 @@ Repeated upstream failures are surfaced on the provider card with a status link.
 - Add any OpenAI-compatible provider with a unique ID, endpoint URL, authentication mode, title, description, and visibility.
 - Store multiple API keys per provider (up to `AI_PROXY_MAX_KEYS`, 1000 by default). Saved keys are never returned to the browser; fields are replace-only.
 - Disable or enable each saved key in the key pool. A disabled key shows its reason and disable time. The setting persists in `providers.<name>.disabledKeys` in `settings.json`.
-- Set RPM, RPD and TPD limits per key, per provider, and per model route. A key without its own limit uses the route limit, then the provider default.
+- Set RPM, RPD and TPD limits per key, per provider, and per model route. A key without its own limit uses the route limit, then the provider default. Each key also has a **Concurrent** limit for in-flight requests on that key; 0 or empty means no limit. A key at its concurrent limit is skipped. If all usable keys are at the limit, the request gets HTTP 429 instead of going over the cap. This does not disable the key.
 - See rolling usage and prompt-cache totals per key and per provider in the dashboard. Counts persist in `key-usage.json` across restarts; keys idle for more than 24 hours are pruned on save.
 - Test connections and fetch model lists without spending generation credits.
 - Remove any provider, including the bundled Stealth provider. Its catalog and routes are cleaned up atomically when saved.
@@ -364,7 +364,7 @@ Routes are tried in order:
 }
 ```
 
-Within a route, provider keys are leased by recent usage: the key with the smallest share of its RPM limit (`used / limit`) is picked, and a key that served in the last minute is picked again only after every usable key has served. The in-flight count, then the per-key last-used time, break ties. Any upstream error releases the key and retries another enabled key on the same route. Retryable failures then continue to the next provider route. A full pass over the routes is retried up to three rounds with exponential backoff (200 ms, 400 ms), and only while some route still has an enabled, non-rejected key that is not in a hard cooldown and is under its limits.
+Within a route, provider keys are leased by recent usage: the key with the smallest share of its RPM limit (`used / limit`) is picked, and a key that served in the last minute is picked again only after every usable key has served. A key at its concurrent request limit is left out of the picker before ranking, and a streaming request holds its slot until the stream ends. The in-flight count, then the per-key last-used time, break ties. Any upstream error releases the key and retries another enabled key on the same route. Retryable failures then continue to the next provider route. A full pass over the routes is retried up to three rounds with exponential backoff (200 ms, 400 ms), and only while some route still has an enabled, non-rejected key that is not in a hard cooldown and is under its limits.
 
 Cooldowns after rate-limit or quota responses have two strengths:
 

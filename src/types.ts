@@ -9,6 +9,8 @@ export interface KeyLimits {
   rpd?: number;
   /** Tokens per rolling day. */
   tpd?: number;
+  /** Requests in flight at once. Omitted or 0 means no limit. */
+  concurrent?: number;
 }
 
 export interface UsageCounts {

@@ -5,6 +5,14 @@ export interface KeyEntry {
   used?: number;
   /** Requests per minute allowed for this key; undefined when it has no limit. */
   rpmLimit?: number;
+  /** Requests allowed in flight at once; undefined or 0 when it has no limit. */
+  concurrentLimit?: number;
+}
+
+export class KeyConcurrencyError extends Error {
+  constructor(provider: string) {
+    super(`All API keys for ${provider} reached their concurrent request limit.`);
+  }
 }
 
 export interface KeyLease extends KeyEntry {
@@ -38,8 +46,11 @@ interface CooldownEntry {
  * 3. On a further tie, prefer the key used longest ago (per-key timestamp),
  *    then the lower index. This keeps the order stable when keys get parked.
  *
- * If every key is busy, it still assigns one (the least-used key) instead of
- * making the request wait.
+ * A key at its concurrent request limit is removed before ranking, so the
+ * usage-balanced picker cannot exceed it. If every key is at its limit, the
+ * lease rejects with KeyConcurrencyError instead of making the request wait.
+ * If no key has a concurrent limit, a busy pool still assigns the least-used
+ * key, as before.
  */
 export class KeyLeaseManager {
   private readonly inUse = new Map<string, Map<string, number>>();
@@ -109,6 +120,9 @@ export class KeyLeaseManager {
       const soonest = Math.min(...entries.map((entry) => cooledMap?.get(entry.key)?.until ?? 0));
       pool = entries.filter((entry) => (cooledMap?.get(entry.key)?.until ?? 0) === soonest);
     }
+    // Drop keys that already have all their concurrent slots in use.
+    pool = pool.filter((entry) => this.hasCapacity(provider, entry, counts));
+    if (!pool.length) return Promise.reject(new KeyConcurrencyError(provider));
     const baseline = Math.max(0, ...pool.map((entry) => entry.rpmLimit ?? 0)) || 1;
     const used = this.lastUsedFor(provider);
     const ranked = [...pool].sort((a, b) =>
@@ -132,6 +146,18 @@ export class KeyLeaseManager {
         else counts.set(chosen.key, current - 1);
       }
     });
+  }
+
+  /** In-flight requests on one key. */
+  inFlight(provider: string, key: string): number {
+    return this.inUse.get(provider)?.get(key) ?? 0;
+  }
+
+  /** True when this key still has an in-flight slot, or has no concurrent limit. */
+  hasCapacity(provider: string, entry: KeyEntry, counts?: Map<string, number>): boolean {
+    if (!entry.concurrentLimit || entry.concurrentLimit <= 0) return true;
+    const used = counts ? counts.get(entry.key) ?? 0 : this.inFlight(provider, entry.key);
+    return used < entry.concurrentLimit;
   }
 
   private lastUsedFor(provider: string): Map<string, number> {

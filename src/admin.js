@@ -307,17 +307,27 @@ async function loadOverviewData() {
   }
 }
 
-function limitInputsHtml(attr, limits = {}, label = "") {
-  return `<div class="limit-fields">${["rpm", "rpd", "tpd"].map(kind => `<label class="field"><span>${label}${kind.toUpperCase()}</span><input type="number" min="1" step="1" ${attr}="${kind}" value="${limits[kind] ?? ""}" placeholder="inherit"></label>`).join("")}</div>`;
+const STANDARD_LIMIT_KINDS = ["rpm", "rpd", "tpd"];
+const KEY_LIMIT_KINDS = ["rpm", "rpd", "tpd", "concurrent"];
+
+function limitInputsHtml(attr, limits = {}, label = "", kinds = STANDARD_LIMIT_KINDS) {
+  return `<div class="limit-fields">${kinds.map(kind => {
+    const concurrent = kind === "concurrent";
+    const title = concurrent ? "Concurrent" : kind.toUpperCase();
+    return `<label class="field"><span>${label}${title}</span><input type="number" min="${concurrent ? 0 : 1}" step="1" ${attr}="${kind}" value="${limits[kind] ?? ""}" placeholder="${concurrent ? "no limit" : "inherit"}"></label>`;
+  }).join("")}</div>`;
 }
 
-function readLimits(container, attr) {
+function readLimits(container, attr, kinds = STANDARD_LIMIT_KINDS) {
   const limits = {};
-  for (const kind of ["rpm", "rpd", "tpd"]) {
+  for (const kind of kinds) {
     const raw = $(`[${attr}="${kind}"]`, container).value.trim();
     if (!raw) continue;
     const value = Number(raw);
-    if (!Number.isInteger(value) || value < 1) throw new Error(`${kind.toUpperCase()} must be a positive whole number.`);
+    const min = kind === "concurrent" ? 0 : 1;
+    if (!Number.isInteger(value) || value < min) throw new Error(`${kind.toUpperCase()} must be a positive whole number.`);
+    // Concurrent 0 means no limit, so it is not saved.
+    if (kind === "concurrent" && value === 0) continue;
     limits[kind] = value;
   }
   return Object.keys(limits).length ? limits : null;
@@ -344,7 +354,7 @@ function savedKeyRowHtml(index, state = { disabled: false }) {
     <span class="key-usage mono">${escapeHtml(usageText(state.usage))}${cache ? `<span class="key-cache">${escapeHtml(cache)}</span>` : ""}</span>
     <label class="key-remove"><input type="checkbox" data-remove-key aria-label="Remove key ${index + 1}"> Remove</label>
     ${disabled ? `<span class="key-note">Disabled ${escapeHtml(when)} · ${escapeHtml(source)} · ${escapeHtml(state.reason || "No reason saved.")}</span>` : ""}
-    <div class="key-sub">${limitInputsHtml("data-key-limit", state.limits || {})}</div>
+    <div class="key-sub">${limitInputsHtml("data-key-limit", state.limits || {}, "", KEY_LIMIT_KINDS)}</div>
   </div>`;
 }
 
@@ -417,7 +427,7 @@ function renderProviders() {
         <label class="toggle-row"><span>Accept Chat Completions and translate to Responses</span><span class="switch"><input type="checkbox" data-field="chatViaResponses" ${provider.chatViaResponses ? "checked" : ""} ${provider.upstreamApi === "responses" ? "" : "disabled"}><span class="switch-track"></span></span></label>
         ${name === "hanzo" ? `<label class="toggle-row"><span>Auto-mint keys for this provider</span><span class="switch"><input type="checkbox" data-field="autoMint" ${provider.autoMint !== false ? "checked" : ""}><span class="switch-track"></span></span></label>` : ""}
         ${provider.fixedModel ? `<div class="locked-model"><span>Fixed model</span><code>${escapeHtml(provider.fixedModel)}</code></div>` : ""}
-        <details class="key-pool"><summary class="key-pool-summary">API keys <span class="key-pool-count">${provider.apiKeyCount || 0} saved</span></summary><p class="fine-print">One key is assigned per response and released when it finishes. Blank replace fields keep saved keys.</p>
+        <details class="key-pool"><summary class="key-pool-summary">API keys <span class="key-pool-count">${provider.apiKeyCount || 0} saved</span></summary><p class="fine-print">One key is assigned per response and released when it finishes. Concurrent 0 or empty means no limit. Blank replace fields keep saved keys.</p>
         <div class="key-table"><div class="key-head"><span>#</span><span>Key</span><span>Status</span><span>Usage now</span><span></span></div>${Array.from({ length: provider.apiKeyCount || 0 }, (_, index) => savedKeyRowHtml(index, (provider.keyStates || [])[index])).join("")}</div>
         <label class="field"><span>Add keys, one per line</span><textarea data-add-keys rows="2" autocomplete="off" spellcheck="false" placeholder="Paste new keys here"></textarea><small>New keys are not shown again. Up to 1000 keys per provider.</small></label></details>
         <div class="limit-block"><div class="limit-title"><strong>Default limits</strong><span>Used now: ${escapeHtml(usageText(usage))}${cache.cacheRead || cache.cacheWrite ? ` · cache ${escapeHtml(String(cache.cacheRead || 0))} read / ${escapeHtml(String(cache.cacheWrite || 0))} written` : ""}</span></div>${limitInputsHtml("data-provider-limit", provider.limits || {})}<small class="fine-print">A key without its own limit uses the route limit, then these provider defaults.</small></div>
@@ -649,7 +659,7 @@ function readProviderCard(name) {
     const savedDisabled = Boolean((current.keyStates || [])[index]?.disabled);
     if (enabled === savedDisabled) keyStatusChanges[index] = !enabled;
     const savedLimits = (current.keyStates || [])[index]?.limits || null;
-    const nextLimits = readLimits(row, "data-key-limit");
+    const nextLimits = readLimits(row, "data-key-limit", KEY_LIMIT_KINDS);
     if (JSON.stringify(savedLimits) !== JSON.stringify(nextLimits)) keyLimitChanges[index] = nextLimits;
   }
   changes.add = $("[data-add-keys]", card).value.split(/\r?\n/).map(key => key.trim()).filter(Boolean);

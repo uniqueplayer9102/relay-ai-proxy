@@ -62,9 +62,11 @@ function parseLimits(value: unknown, name: string): KeyLimits | undefined {
   if (value === undefined || value === null) return undefined;
   const input = object(value, name);
   const limits: KeyLimits = {};
-  for (const field of ["rpm", "rpd", "tpd"] as const) {
+  for (const field of ["rpm", "rpd", "tpd", "concurrent"] as const) {
     const limit = input[field];
     if (limit === undefined || limit === null) continue;
+    // A concurrent limit of 0 is the same as no limit, so it is not stored.
+    if (field === "concurrent" && limit === 0) continue;
     if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 1_000_000_000) {
       throw new SettingsValidationError(`${name}.${field} must be a positive integer.`);
     }

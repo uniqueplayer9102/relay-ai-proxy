@@ -3,7 +3,7 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import { createAnthropicStreamTransform, fromAnthropicResponse, toAnthropicRequest } from "./anthropic.js";
 import { createOpenAiMessagesStream, estimateTokens, fromOpenAiChatCompletion, toOpenAiChatBody } from "./messages.js";
 import { recordAudit, type AuditAttempt, type AuditEntry, type AuditOutcome, type AuditTokens } from "./audit.js";
-import { KeyLeaseManager, type KeyEntry, type KeyLease } from "./key-pool.js";
+import { KeyConcurrencyError, KeyLeaseManager, type KeyEntry, type KeyLease } from "./key-pool.js";
 import { PluginRegistry } from "./plugins.js";
 import { createResponsesStreamTransform, fromResponsesResponse, toResponsesRequest } from "./responses.js";
 import { applyOpenAiChatReasoning, applyResponsesReasoning, ReasoningError, resolveReasoning, responseReasoningOptions, stripResponseReasoningOptions, type ReasoningOverride } from "./reasoning.js";
@@ -147,6 +147,7 @@ interface RouteOutcome {
 type AttemptResult =
   | { kind: "retry"; clientError?: ClientError; retryAfterSeconds?: number }
   | { kind: "handoff"; reply: FastifyReply }
+  | { kind: "capacity" }
   | { kind: "aborted" };
 
 function elapsed(startedAt: number): number {
@@ -393,11 +394,13 @@ export class ProxyService {
   ): boolean {
     return candidates.some((route) => {
       const provider = settings.providers[route.provider];
-      return enabledKeyEntries(provider).some((entry) =>
-        !rejectedKeys.get(route)?.has(entry.index)
-        && !this.leases.isHardCooled(route.provider, entry.key)
-        && this.usage.canUse(route.provider, entry.key, resolveKeyLimits(provider.limits, route.limits, provider.keyLimits?.[entry.key]))
-      );
+      return enabledKeyEntries(provider).some((entry) => {
+        const limits = resolveKeyLimits(provider.limits, route.limits, provider.keyLimits?.[entry.key]);
+        return !rejectedKeys.get(route)?.has(entry.index)
+          && !this.leases.isHardCooled(route.provider, entry.key)
+          && this.usage.canUse(route.provider, entry.key, limits)
+          && this.leases.hasCapacity(route.provider, { ...entry, ...(limits.concurrent ? { concurrentLimit: limits.concurrent } : {}) });
+      });
     });
   }
 
@@ -426,7 +429,8 @@ export class ProxyService {
         usableKeys.push({
           ...entry,
           used: usage.rpm,
-          ...(limits.rpm !== undefined && limits.rpm > 0 ? { rpmLimit: limits.rpm } : {})
+          ...(limits.rpm !== undefined && limits.rpm > 0 ? { rpmLimit: limits.rpm } : {}),
+          ...(limits.concurrent !== undefined && limits.concurrent > 0 ? { concurrentLimit: limits.concurrent } : {})
         });
       }
       if (!usableKeys.length) {
@@ -453,6 +457,11 @@ export class ProxyService {
       const result = await this.runAttempt(ctx, route, providerConfig, pool, attemptedKeys, rejectedKeys);
       if (result.kind === "aborted") return { aborted: true };
       if (result.kind === "handoff") return { reply: result.reply, limitReached };
+      if (result.kind === "capacity") {
+        // Every usable key is at its concurrent limit. Do not exceed it; report the limit.
+        limitReached = true;
+        break;
+      }
       if (result.clientError) clientError = result.clientError;
       if (result.retryAfterSeconds !== undefined) {
         retryAfterSeconds = retryAfterSeconds === undefined
@@ -773,6 +782,7 @@ export class ProxyService {
       this.recordUsage(ctx, route, lease, extracted, extracted.usage, tokenEstimate(ctx.requestBody) + tokenEstimate(extracted.content), upstream.status, "success");
       return { kind: "handoff", reply: reply.send(rawBody) };
     } catch (error) {
+      if (error instanceof KeyConcurrencyError) return { kind: "capacity" };
       if (clientDisconnected || request.raw.aborted || reply.raw.destroyed) return { kind: "aborted" };
       const message = maskSecrets(error instanceof Error ? error.message : "Network error", secrets);
       this.recordAttempt(ctx, {

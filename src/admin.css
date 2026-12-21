@@ -249,7 +249,7 @@ html[data-theme="light"] select{background-color:var(--surface)}
 .key-usage{font-size:11px;color:var(--faint);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .key-cache{display:block;color:var(--ok);font-size:11px;opacity:.85}
 .key-sub{grid-column:1/-1;padding:0 0 6px}
-.key-sub .limit-fields{max-width:420px}
+.key-sub .limit-fields{max-width:560px}
 .key-sub .field>span{font-size:11px}
 .key-remove{display:flex;align-items:center;gap:4px;font-size:11px;color:var(--faint);white-space:nowrap}
 .limit-block{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
