@@ -100,6 +100,12 @@
           <p id="overview-disabled" class="summary-line" hidden></p>
 
           <section class="panel">
+            <div class="panel-heading"><div><h2>Running requests <span class="live-badge"><span class="live-dot"></span>live</span></h2><p>Requests in flight right now. Updates by itself.</p></div><span id="active-count" class="panel-count">0 running</span></div>
+            <div class="row-head active-grid"><span>ID</span><span>Model</span><span>Provider</span><span>Endpoint</span><span>Stream</span><span class="num">Running</span></div>
+            <div id="overview-active" class="data-rows"><div class="data-empty">No requests running.</div></div>
+          </section>
+
+          <section class="panel">
             <div class="panel-heading"><div><h2>Recent activity</h2><p id="stat-provider-caption">Requests recorded by the proxy.</p></div><button class="text-button" data-view-target="chats" type="button">Open chats</button></div>
             <div id="overview-activity" class="data-rows"></div>
           </section>

@@ -24,7 +24,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full request lifecycle, subsystem
 - **Local plugins.** Provider-scoped hooks for base URLs, headers, request rewriting, and custom model discovery.
 - **Prompt-cache accounting.** Cache read and write tokens from Anthropic and OpenAI/Responses usage objects are recorded per key, per model, and per request.
 - **Audit trail.** The newest 500 requests are kept in memory with request ID, route, key index, latency, tokens, cache use, and outcome.
-- **Admin dashboard.** Provider health, disabled-key summary, connection tests, masked key pools, route editing, request trail, error log, saved conversations, and safe live settings edits.
+- **Admin dashboard.** Provider health, live running requests, disabled-key summary, connection tests, masked key pools, route editing, request trail, error log, saved conversations, and safe live settings edits.
 - **Hugging Face export.** Upload the chat log on demand, or let Relay archive it automatically in numbered batches of 100 conversations.
 - **Proxy pool and key minting.** Check proxies, import public lists, and mint Hanzo keys through idle proxies on demand or on a timer.
 - **Optional HTTPS.** Built-in TLS from certificate files, or run behind a reverse proxy.
@@ -241,6 +241,7 @@ Admin API:
 | `PUT` | `/admin/export/huggingface` | Save repo, path, privacy, create flag, and an optional token (`""` or `null` clears it) |
 | `POST` | `/admin/export/huggingface` | Start a background upload (HTTP 202, 409 if one is already running) |
 | `POST` | `/admin/export/huggingface/roll` | Archive one batch now (409 if a roll-up is already running or a concurrent take changed the log, 400 when export is not configured) |
+| `GET` | `/admin/active` | Live snapshot of proxy requests in flight: `count` and `requests` sorted by start time, each with id, endpoint, model, provider, masked key label, stream flag, attempt and read-time duration |
 
 ### Settings
 

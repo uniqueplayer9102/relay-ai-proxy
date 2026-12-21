@@ -62,6 +62,7 @@ Key points about the pipeline:
 | `src/proxy.ts` | `ProxyService.forward` with `tryRoute`, `runAttempt`, translated-stream helpers, pass-through stream pump, usage settlement, and audit finalization. |
 | `src/providers.ts` | Key pool helpers, auth-failure classification, route compatibility, secret masking, base URL and header construction, proxy address validation. |
 | `src/settings.ts` | Strict validation of `settings.json`, atomic writes, revision counter, `disableKey` / `enableKey` queue, public settings projection with masked key states. |
+| `src/active-requests.ts` | In-memory registry of proxy requests in flight, with masked key labels and read-time durations. No prompts, replies, tokens or client addresses. |
 | `src/key-pool.ts` | `KeyLeaseManager`: usage-balanced leasing by share of the key's RPM limit, in-flight and last-used tiebreaks, soft/hard cooldown parking, cooled counts. |
 | `src/key-usage.ts` | Rolling per-key and per-model request/token/cache buckets in `key-usage.json`, with idle-key pruning and dirty-only persistence. |
 | `src/anthropic.ts` | OpenAI Chat ↔ Anthropic Messages translation, including streaming, tools, images, thinking, and cache usage fields. |

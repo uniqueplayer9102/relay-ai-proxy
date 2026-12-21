@@ -528,6 +528,12 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     return Object.fromEntries(healthReport().map((report) => [report.name, report]));
   });
 
+  // Live requests in flight. Read-only, never contains prompts, replies or full keys.
+  app.get("/admin/active", async (request, reply) => {
+    if (!authorize(request, reply)) return reply;
+    return proxy.active.snapshot();
+  });
+
   app.get("/admin/audit", async (request, reply) => {
     if (!authorize(request, reply)) return reply;
     const query = request.query as { limit?: string; outcome?: string; provider?: string; model?: string };

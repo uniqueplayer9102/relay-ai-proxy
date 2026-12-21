@@ -3,6 +3,7 @@ import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
+import { ActiveRequestRegistry, maskedKeyLabel } from "../src/active-requests.js";
 import { buildApp } from "../src/app.js";
 import { resetAudit } from "../src/audit.js";
 import { createAnthropicStreamTransform } from "../src/anthropic.js";
@@ -1945,10 +1946,13 @@ test("the dashboard and its static assets are available", async () => {
   assert.match(script.body, /data-key-limit/);
   assert.match(dashboard.body, /id="toggle-error-groups"/);
   assert.match(script.body, /groupErrorsByProvider/);
+  assert.match(dashboard.body, /id="overview-active"/);
+  assert.match(script.body, /\/admin\/active/);
   const styles = await app.inject({ method: "GET", url: "/admin/admin.css" });
   assert.equal(styles.statusCode, 200);
   assert.match(styles.body, /html\[data-theme="light"\]/);
   assert.match(styles.body, /--mono/);
+  assert.match(styles.body, /\.active-grid/);
   // The small-screen provider fix: only the column header is hidden, never the rows.
   assert.match(styles.body, /\.row-head\.provider-grid\{display:none\}/);
   // A bare ".provider-grid{display:none}" (not the .row-head-scoped one) would hide the rows too.
@@ -3663,6 +3667,119 @@ test("the dashboard renders and saves the no-log toggle", async () => {
   elements.get("server-log-conversations").checked = true;
   await listeners.get("save-settings")?.click?.();
   assert.equal(savedBody?.server?.logConversations, true, "the toggle value is sent on save");
+});
+
+test("the active request registry adds, updates, snapshots and removes", () => {
+  const registry = new ActiveRequestRegistry();
+  const id = registry.add({ endpoint: "/v1/chat/completions", model: "demo", streaming: true });
+  assert.match(id, /^req_[0-9a-f]{8}$/);
+  assert.equal(maskedKeyLabel("abc", 0), "key 1", "a short key is never shown in full");
+  const key = maskedKeyLabel("sk-secret-key-1234", 1);
+  assert.equal(key, "key 2 · …1234");
+  registry.update(id, { provider: "unorouter", routeModel: "upstream-one", key, attempt: 2 });
+  const snapshot = registry.snapshot(Date.now() + 1500);
+  assert.equal(snapshot.count, 1);
+  const entry = snapshot.requests[0];
+  assert.equal(entry.id, id);
+  assert.equal(entry.endpoint, "/v1/chat/completions");
+  assert.equal(entry.model, "demo");
+  assert.equal(entry.provider, "unorouter");
+  assert.equal(entry.routeModel, "upstream-one");
+  assert.equal(entry.streaming, true);
+  assert.equal(entry.attempt, 2);
+  assert.equal(entry.key, key);
+  assert.equal(entry.key?.includes("sk-secret"), false);
+  assert.ok(entry.durationSeconds >= 1.4 && entry.durationSeconds <= 1.6, `unexpected duration ${entry.durationSeconds}`);
+  registry.remove(id);
+  assert.deepEqual(registry.snapshot(), { count: 0, requests: [] });
+});
+
+test("the active request endpoint is behind auth and empty when idle", async () => {
+  const app = await buildApp(storeFor(), { logger: false });
+  assert.equal((await app.inject({ method: "GET", url: "/admin/active" })).statusCode, 401);
+  const response = await app.inject({ method: "GET", url: "/admin/active", headers: authorization });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.json(), { count: 0, requests: [] });
+  await app.close();
+});
+
+test("a running proxy request appears in the live registry without secrets", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let calls = 0;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+    calls += 1;
+    await gate;
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const pending = app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  await waitFor(async () => calls === 1);
+  const live = await app.inject({ method: "GET", url: "/admin/active", headers: authorization });
+  const snapshot = live.json();
+  assert.equal(snapshot.count, 1);
+  const entry = snapshot.requests[0];
+  assert.match(entry.id, /^req_/);
+  assert.equal(entry.endpoint, "/v1/chat/completions");
+  assert.equal(entry.model, "demo");
+  assert.equal(entry.provider, "unorouter");
+  assert.equal(entry.streaming, false);
+  assert.equal(entry.attempt, 1);
+  assert.ok(entry.durationSeconds >= 0);
+  assert.match(entry.key, /^key 1/);
+  assert.equal(JSON.stringify(snapshot).includes("unorouter-secret"), false, "the full key is never exposed");
+  assert.equal(JSON.stringify(snapshot).includes("Hello"), false, "messages are never stored");
+  release?.();
+  const done = await pending;
+  assert.equal(done.statusCode, 200);
+  await waitFor(async () => (await app.inject({ method: "GET", url: "/admin/active", headers: authorization })).json().count === 0);
+  await app.close();
+});
+
+test("a live registry entry is removed after an upstream error", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async () => {
+    throw new Error("network down");
+  } });
+  const failed = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(failed.statusCode, 502);
+  const live = await app.inject({ method: "GET", url: "/admin/active", headers: authorization });
+  assert.equal(live.json().count, 0);
+  await app.close();
+});
+
+test("a live registry entry is removed when the client disconnects", async () => {
+  const settings = configuration();
+  settings.models.demo = [settings.models.demo[0]];
+  let blocked = true;
+  let started = false;
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: (_input, init) => {
+    started = true;
+    if (!blocked) return Promise.resolve(new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+  } });
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  const address = app.server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  const client = new AbortController();
+  const pending = fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: "POST",
+    headers: { authorization: "Bearer test-proxy-key", "content-type": "application/json" },
+    body: JSON.stringify(chatBody()),
+    signal: client.signal
+  }).catch(() => undefined);
+  await waitFor(async () => started);
+  const running = await app.inject({ method: "GET", url: "/admin/active", headers: authorization });
+  assert.equal(running.json().count, 1);
+  client.abort();
+  await pending;
+  blocked = false;
+  await waitFor(async () => (await app.inject({ method: "GET", url: "/admin/active", headers: authorization })).json().count === 0);
+  await app.close();
 });
 
 test("the errors view groups rows by provider with counts and an empty state", async () => {

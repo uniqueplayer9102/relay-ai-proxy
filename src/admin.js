@@ -292,6 +292,58 @@ function renderOverviewErrors(errors) {
   }).join("") : '<div class="data-empty">No errors logged.</div>');
 }
 
+let activePollTimer;
+let activePolling = false;
+let activeRequestsPending = false;
+let currentView = "overview";
+
+function activeDuration(seconds) {
+  const value = Math.max(0, Number(seconds) || 0);
+  return value < 10 ? `${value.toFixed(1)}s` : `${Math.round(value)}s`;
+}
+
+function renderActiveRequests(snapshot) {
+  const requests = Array.isArray(snapshot?.requests) ? snapshot.requests : [];
+  const count = Number(snapshot?.count) || requests.length;
+  $("#active-count").textContent = `${count} running`;
+  $("#overview-active").innerHTML = requests.length ? requests.map(request => {
+    const provider = request.provider ? escapeHtml(request.provider) : `<span class="dim">waiting</span>`;
+    return `<div class="data-row active-grid"><span class="mono dim" title="${escapeHtml(request.id)}">${escapeHtml(request.id)}</span><span class="strong mono" title="${escapeHtml(request.model)}">${escapeHtml(request.model)}</span><span class="dim">${provider}</span><span class="active-endpoint mono" title="${escapeHtml(request.endpoint)}">${escapeHtml(request.endpoint)}</span><span class="dim">${request.streaming ? "yes" : "no"}</span><span class="num dim">${escapeHtml(activeDuration(request.durationSeconds))}</span></div>`;
+  }).join("") : `<div class="data-empty">No requests running.</div>`;
+}
+
+async function loadActiveRequests() {
+  if (activeRequestsPending) return;
+  activeRequestsPending = true;
+  try {
+    renderActiveRequests(await api("/admin/active"));
+  } catch {
+    // Keep the last table on a transient poll failure.
+  } finally {
+    activeRequestsPending = false;
+  }
+}
+
+function stopActivePolling() {
+  if (!activePolling) return;
+  clearInterval(activePollTimer);
+  activePollTimer = undefined;
+  activePolling = false;
+}
+
+function syncActivePolling() {
+  const shouldPoll = currentView === "overview" && !document.hidden;
+  if (shouldPoll && !activePolling) {
+    activePolling = true;
+    void loadActiveRequests();
+    activePollTimer = setInterval(() => { void loadActiveRequests(); }, 1000);
+  } else if (!shouldPoll) {
+    stopActivePolling();
+  }
+}
+
+document.addEventListener("visibilitychange", syncActivePolling);
+
 async function loadOverviewData() {
   try {
     const [chats, errors] = await Promise.all([
@@ -1235,6 +1287,7 @@ $("#hf-upload")?.addEventListener("click", async () => {
 
 function showView(name) {
   if (!viewMeta[name]) name = "overview";
+  currentView = name;
   if (name === "overview") void loadOverviewData();
   if (name === "errors") void loadErrors();
   if (name === "audit") void loadAudit();
@@ -1247,6 +1300,7 @@ function showView(name) {
   $("#page-title").textContent = title;
   $("#page-description").textContent = description;
   if (location.hash !== `#${name}`) history.replaceState(null, "", `#${name}`);
+  syncActivePolling();
 }
 
 $("#login-form").addEventListener("submit", async event => {

@@ -1,5 +1,6 @@
 import { Readable, Transform, type TransformCallback } from "node:stream";
 import type { FastifyReply, FastifyRequest } from "fastify";
+import { ActiveRequestRegistry, maskedKeyLabel } from "./active-requests.js";
 import { createAnthropicStreamTransform, fromAnthropicResponse, toAnthropicRequest } from "./anthropic.js";
 import { createOpenAiMessagesStream, estimateTokens, fromOpenAiChatCompletion, toOpenAiChatBody } from "./messages.js";
 import { recordAudit, type AuditAttempt, type AuditEntry, type AuditOutcome, type AuditTokens } from "./audit.js";
@@ -131,6 +132,8 @@ interface ForwardContext {
   anthropicInbound?: boolean;
   /** Estimated prompt tokens of the inbound Anthropic request (for usage lines). */
   inputTokens?: number;
+  /** Live registry entry for this request; removed when the response closes. */
+  activeId: string;
 }
 
 interface RouteOutcome {
@@ -160,6 +163,8 @@ export class ProxyService {
   private secretsCache: string[] = [];
   /** Replays an identical non-streaming request while its TTL lasts. */
   readonly answers = new AnswerCache();
+  /** Requests running right now, exposed read-only to the admin. */
+  readonly active = new ActiveRequestRegistry();
 
   constructor(
     private readonly store: SettingsStore,
@@ -173,6 +178,7 @@ export class ProxyService {
   close(): void {
     for (const controller of this.activeRequests) controller.abort(new Error("Server shutting down."));
     this.activeRequests.clear();
+    this.active.clear();
   }
 
   /** Secret list for redaction, rebuilt only when settings change. */
@@ -300,6 +306,15 @@ export class ProxyService {
       completeAudit("no_provider", 503);
       return sendError(503, "This model has no enabled provider routes.", "api_error", "no_available_provider");
     }
+    // Live view only: no prompts, replies, tokens, client addresses or full keys.
+    const activeId = this.active.add({
+      endpoint: anthropicInbound ? "/v1/messages" : `/v1/${endpoint}`,
+      model: publicModel,
+      streaming: streamingRequest
+    });
+    const finishActive = (): void => { this.active.remove(activeId); };
+    reply.raw.once("close", finishActive);
+    reply.raw.once("finish", finishActive);
     const ctx: ForwardContext = {
       endpoint,
       request,
@@ -315,6 +330,7 @@ export class ProxyService {
       saveConversation,
       audit,
       completeAudit,
+      activeId,
       ...(cacheKey && cacheTtlMs ? { cacheKey, cacheTtlMs } : {}),
       ...(anthropicInbound ? { anthropicInbound, inputTokens } : {})
     };
@@ -454,7 +470,7 @@ export class ProxyService {
         break;
       }
 
-      const result = await this.runAttempt(ctx, route, providerConfig, pool, attemptedKeys, rejectedKeys);
+      const result = await this.runAttempt(ctx, route, providerConfig, pool, attemptedKeys, rejectedKeys, round + 1);
       if (result.kind === "aborted") return { aborted: true };
       if (result.kind === "handoff") return { reply: result.reply, limitReached };
       if (result.kind === "capacity") {
@@ -479,7 +495,8 @@ export class ProxyService {
     providerConfig: ProviderSettings,
     usableKeys: KeyEntry[],
     attemptedKeys: Set<number>,
-    rejectedKeys: Map<RouteSettings, Set<number>>
+    rejectedKeys: Map<RouteSettings, Set<number>>,
+    attempt: number
   ): Promise<AttemptResult> {
     const { request, reply, settings, endpoint, publicModel, secrets, streamingRequest } = ctx;
     const controller = new AbortController();
@@ -535,6 +552,12 @@ export class ProxyService {
     try {
       lease = await this.leases.acquire(route.provider, usableKeys, controller.signal);
       attemptedKeys.add(lease.index);
+      this.active.update(ctx.activeId, {
+        provider: route.provider,
+        routeModel: route.model,
+        key: maskedKeyLabel(lease.key, lease.index),
+        attempt
+      });
       this.usage.recordRequest(route.provider, lease.key, publicModel);
       recordUpstreamAttempt();
       const provider = { ...providerConfig, apiKey: lease.key };
