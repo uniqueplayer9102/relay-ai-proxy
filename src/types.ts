@@ -136,6 +136,8 @@ export interface Settings {
   server: ServerSettings;
   providers: Record<string, ProviderSettings>;
   models: Record<string, RouteSettings[]>;
+  /** Per-model reasoning effort overrides keyed by public model name. Missing entries inherit the server default. */
+  modelReasoning?: Record<string, ReasoningEffort>;
   /** Proxy list used for account minting. */
   proxies?: string[];
   modelCatalogs?: Record<string, string[]>;
@@ -155,6 +157,7 @@ export interface PublicSettings {
   server: Omit<ServerSettings, "proxyApiKey"> & { hasProxyApiKey: boolean };
   providers: Record<string, PublicProviderSettings>;
   models: Record<string, RouteSettings[]>;
+  modelReasoning?: Record<string, ReasoningEffort>;
   proxies: string[];
   modelCatalogs?: Record<string, string[]>;
   modelAvailability?: Record<string, Record<string, boolean>>;
@@ -193,6 +196,8 @@ export interface SettingsUpdate {
   /** Remove providers and all associated routes, catalogs and availability atomically. */
   removeProviders?: string[];
   models?: Record<string, RouteSettings[]>;
+  /** Full per-model effort map. An empty string or null removes one entry. */
+  modelReasoning?: Record<string, ReasoningEffort | "" | null>;
   modelCatalogs?: Record<string, string[]>;
   modelAvailability?: Record<string, Record<string, boolean>>;
 }

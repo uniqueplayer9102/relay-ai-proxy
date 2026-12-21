@@ -1771,6 +1771,8 @@ test("the dashboard and its static assets are available", async () => {
   assert.match(script.body, /\/admin\/export\/huggingface/);
   assert.match(script.body, /\/admin\/settings\/export/);
   assert.match(script.body, /server-log-conversations/);
+  assert.match(script.body, /model-reasoning/);
+  assert.match(script.body, /modelReasoning/);
   const styles = await app.inject({ method: "GET", url: "/admin/admin.css" });
   assert.equal(styles.statusCode, 200);
   assert.match(styles.body, /html\[data-theme="light"\]/);
@@ -1900,6 +1902,98 @@ test("admin settings store a validated reasoning default", async () => {
   await store.update({ server: { reasoningEffort: null } });
   assert.equal(store.get().server.reasoningEffort, undefined);
   await assert.rejects(store.update({ server: { reasoningEffort: "extreme" as never } }), /server.reasoningEffort/);
+});
+
+test("per-model reasoning effort parses, persists, and drops stale or invalid entries", async () => {
+  const settings = configuration();
+  settings.modelReasoning = { demo: "high" };
+  assert.equal(validateSettings(settings).modelReasoning?.demo, "high");
+  const invalid = configuration();
+  invalid.modelReasoning = { demo: "extreme" as never };
+  assert.throws(() => validateSettings(invalid), /modelReasoning\.demo/);
+  const stale = configuration();
+  stale.modelReasoning = { removed: "low" };
+  assert.equal(validateSettings(stale).modelReasoning, undefined, "entries for unknown models are dropped");
+  const empty = configuration();
+  empty.modelReasoning = { demo: "" as never };
+  assert.equal(validateSettings(empty).modelReasoning, undefined, "an empty value removes the override");
+
+  const store = storeFor();
+  const saved = await store.update({ modelReasoning: { demo: "medium" } });
+  assert.equal(store.get().modelReasoning?.demo, "medium");
+  assert.equal(saved.modelReasoning?.demo, "medium", "the saved map is returned to the browser");
+  await store.update({ modelReasoning: { demo: "" } });
+  assert.equal(store.get().modelReasoning, undefined, "clearing the map removes the override");
+  await assert.rejects(store.update({ modelReasoning: { demo: "turbo" as never } }), /modelReasoning\.demo/);
+});
+
+test("per-model reasoning effort beats the global default and still yields to the client", async () => {
+  const settings = configuration();
+  settings.server.reasoningEffort = "low";
+  settings.modelReasoning = { demo: "high" };
+  settings.models.demo = [settings.models.demo[0]];
+  settings.models.plain = [{ provider: "unorouter", model: "upstream-one", enabled: true }];
+  const captured: Record<string, any>[] = [];
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async (_input, init) => {
+    captured.push(JSON.parse(String(init?.body)));
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const perModel = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody() });
+  assert.equal(perModel.statusCode, 200);
+  assert.equal(captured[0].reasoning_effort, "high", "the per-model value wins over the global default");
+  const inherited = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: { ...chatBody(), model: "plain" } });
+  assert.equal(inherited.statusCode, 200);
+  assert.equal(captured[1].reasoning_effort, "low", "a model without an override uses the global default");
+  const clientOverride = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: { ...chatBody(), reasoning_effort: "minimal" } });
+  assert.equal(clientOverride.statusCode, 200);
+  assert.equal(captured[2].reasoning_effort, "minimal", "a request value still wins over the per-model override");
+  const thinkingOff = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: { ...chatBody(), thinking: { type: "disabled" } } });
+  assert.equal(thinkingOff.statusCode, 200);
+  assert.equal(captured[3].reasoning_effort, "none", "an Anthropic-style thinking request still wins");
+  await app.close();
+});
+
+test("per-model reasoning effort applies to streaming chat requests", async () => {
+  const settings = configuration();
+  settings.server.reasoningEffort = "low";
+  settings.modelReasoning = { demo: "xhigh" };
+  settings.models.demo = [settings.models.demo[0]];
+  const captured: Record<string, any>[] = [];
+  const streamBody = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async (_input, init) => {
+    captured.push(JSON.parse(String(init?.body)));
+    return new Response(streamBody, { status: 200, headers: { "content-type": "text/event-stream" } });
+  } });
+  const response = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: authorization, payload: chatBody(true) });
+  assert.equal(response.statusCode, 200);
+  assert.match(response.body, /"content":"ok"/);
+  assert.equal(captured[0].stream, true);
+  assert.equal(captured[0].reasoning_effort, "xhigh");
+  await app.close();
+});
+
+test("per-model reasoning effort maps to an Anthropic Messages request", async () => {
+  const settings = configuration();
+  settings.server.reasoningEffort = "low";
+  settings.modelReasoning = { demo: "medium" };
+  settings.models.demo = [settings.models.demo[0]];
+  let seenBody: Record<string, any> = {};
+  const app = await buildApp(storeFor(settings), { logger: false, fetchImpl: async (_input, init) => {
+    seenBody = JSON.parse(String(init.body));
+    return new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: "hi" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 }
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  } });
+  const response = await app.inject({
+    method: "POST", url: "/v1/messages",
+    headers: { "x-api-key": "test-proxy-key", "anthropic-version": "2023-06-01" },
+    payload: { model: "demo", max_tokens: 100, messages: [{ role: "user", content: "hello" }] }
+  });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.json().type, "message");
+  assert.equal(seenBody.reasoning_effort, "medium");
+  await app.close();
 });
 
 test("upstream reasoning is exposed as reasoning_content in normal responses and can be turned off", async () => {

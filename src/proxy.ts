@@ -262,7 +262,9 @@ export class ProxyService {
     let reasoning: ReasoningOverride | undefined;
     let includeReasoning = true;
     try {
-      reasoning = endpoint === "embeddings" ? undefined : resolveReasoning(requestBodyRecord, settings.server.reasoningEffort);
+      // A per-model effort wins over the server default; a client request still wins over both.
+      const modelEffort = settings.modelReasoning?.[publicModel];
+      reasoning = endpoint === "embeddings" ? undefined : resolveReasoning(requestBodyRecord, modelEffort ?? settings.server.reasoningEffort);
       if (endpoint !== "embeddings") includeReasoning = responseReasoningOptions(requestBodyRecord).include;
     } catch (error) {
       if (error instanceof ReasoningError) {

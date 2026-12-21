@@ -338,6 +338,8 @@ Each provider gets the value in its own format: `reasoning_effort` for OpenAI-co
 
 Set a server-wide default with `server.reasoningEffort` in `settings.json` or the Settings page. A request value overrides it.
 
+Each model can override that default. Set `modelReasoning.<publicModel>` in `settings.json`, or use the **Reasoning effort** dropdown on a model card in the Models page. A model with no entry inherits `server.reasoningEffort`; the dropdown shows the inherited value. The order is: request value, then the model value, then the server default, then the provider default. The override applies to streaming and non-streaming chat requests and to `/v1/messages`, and is skipped for embeddings.
+
 ### Reasoning in responses
 
 Translated providers expose their thinking as OpenAI-compatible `reasoning_content`:

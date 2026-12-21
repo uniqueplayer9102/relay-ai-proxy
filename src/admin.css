@@ -306,6 +306,8 @@ html[data-theme="light"] select{background-color:var(--surface)}
 .model-heading .button{justify-self:end}
 .model-card-header .button{justify-self:end}
 .model-card-body{padding:10px 14px 14px;border-top:1px solid var(--line);background:var(--raised)}
+.model-meta-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0 14px;align-items:start;max-width:760px;margin-bottom:8px}
+.model-meta-fields .field{margin-bottom:0;max-width:none}
 .public-model-field{max-width:440px;margin-bottom:8px}
 .routes-label{display:flex;justify-content:space-between;gap:10px;margin:6px 0}
 .routes-label strong{font-size:11px;font-weight:500;color:var(--faint)}

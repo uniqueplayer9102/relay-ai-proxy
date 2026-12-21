@@ -440,6 +440,12 @@ document.addEventListener("click", event => {
   toggle.setAttribute("aria-expanded", String(!editor.hidden));
 });
 
+document.addEventListener("change", event => {
+  if (!event.target.closest(".model-reasoning")) return;
+  const card = event.target.closest(".model-card");
+  if (card) updateModelReasoningHint(card);
+});
+
 function updateProviderWarnings() {
   for (const [name, state] of Object.entries(health)) {
     const element = $(`[data-provider-warning="${CSS.escape(name)}"]`);
@@ -472,6 +478,7 @@ function renderServerSettings() {
 
 function syncModelDraft() {
   const models = {};
+  const modelReasoning = {};
   for (const card of $$(".model-card")) {
     const name = $(".model-public", card).value.trim();
     if (!name) throw new Error("Name your existing public model before adding another.");
@@ -485,8 +492,11 @@ function syncModelDraft() {
         ...(limits ? { limits } : {})
       };
     });
+    const effort = $(".model-reasoning", card)?.value || "";
+    if (effort) modelReasoning[name] = effort;
   }
   settings.models = models;
+  settings.modelReasoning = modelReasoning;
 }
 
 function catalogModels(name) {
@@ -561,11 +571,38 @@ function updateRoutePriorities(card) {
   $(".model-route-count", card).textContent = String(count);
 }
 
+const REASONING_CHOICES = [["none", "None"], ["minimal", "Minimal"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra high"], ["max", "Max"]];
+
+function modelReasoningHtml(publicModel) {
+  const selected = settings.modelReasoning?.[publicModel] || "";
+  const globalDefault = settings.server.reasoningEffort || "";
+  const inheritLabel = globalDefault
+    ? `Inherit global default · ${globalDefault}`
+    : "Inherit global default · provider default";
+  const options = [`<option value="">${escapeHtml(inheritLabel)}</option>`,
+    ...REASONING_CHOICES.map(([value, label]) => `<option value="${value}" ${value === selected ? "selected" : ""}>${label}</option>`)
+  ].join("");
+  const hint = selected
+    ? `Overrides the global default${globalDefault ? ` (${globalDefault})` : ""}. A request can still override it.`
+    : `Using the global default${globalDefault ? ` (${globalDefault})` : " (provider default)"}. A request can still override it.`;
+  return `<label class="field model-reasoning-field"><span>Reasoning effort</span><select class="model-reasoning" data-model-reasoning>${options}</select><small class="model-reasoning-hint">${escapeHtml(hint)}</small></label>`;
+}
+
+function updateModelReasoningHint(card) {
+  const select = $(".model-reasoning", card);
+  const hint = $(".model-reasoning-hint", card);
+  if (!select || !hint) return;
+  const globalDefault = settings.server.reasoningEffort || "";
+  hint.textContent = select.value
+    ? `Overrides the global default${globalDefault ? ` (${globalDefault})` : ""}. A request can still override it.`
+    : `Using the global default${globalDefault ? ` (${globalDefault})` : " (provider default)"}. A request can still override it.`;
+}
+
 function modelCardHtml(publicModel, routes, index) {
   const usage = settings.usage?.models?.[publicModel] || {};
   return `<article class="model-card">
     <header class="model-card-header"><h3 class="model-title" title="${escapeHtml(publicModel)}">${escapeHtml(publicModel)}</h3><span class="model-route-count"></span><span class="num model-usage">${number(usage.rpm)}</span><span class="num model-usage">${number(usage.rpd)}</span><span class="num model-usage">${number(usage.tpd)}</span><button class="button danger small" data-delete-model type="button">Delete</button></header>
-    <div class="model-card-body"><label class="field public-model-field"><span>Public model ID</span><input class="model-public" value="${escapeHtml(publicModel)}" spellcheck="false" placeholder="my-fast-model"><small>Clients send this name in their request.</small></label>
+    <div class="model-card-body"><div class="model-meta-fields"><label class="field public-model-field"><span>Public model ID</span><input class="model-public" value="${escapeHtml(publicModel)}" spellcheck="false" placeholder="my-fast-model"><small>Clients send this name in their request.</small></label>${modelReasoningHtml(publicModel)}</div>
       <div class="routes-label"><strong>Fallback routes · first available wins</strong><span>Arrows change priority</span></div>
       <div class="routes-list">${routes.map(route => routeHtml(route)).join("")}</div>
       <div class="model-card-footer"><p>Retries happen only before response streaming starts.</p><button class="button ghost small" data-add-route type="button">Add route</button></div>
@@ -640,7 +677,8 @@ function collectSettings() {
     providers: {},
     modelCatalogs: discoveredModels,
     modelAvailability: settings.modelAvailability || {},
-    models: {}
+    models: {},
+    modelReasoning: {}
   };
   const newProxyKey = $("#new-proxy-key").value;
   if (newProxyKey) update.server.proxyApiKey = newProxyKey;
@@ -660,6 +698,8 @@ function collectSettings() {
     });
     if (!routes.length) throw new Error(`${publicName} needs at least one provider route.`);
     update.models[publicName] = routes;
+    const effort = $(".model-reasoning", card)?.value || "";
+    if (effort) update.modelReasoning[publicName] = effort;
   }
   return update;
 }

@@ -319,6 +319,20 @@ export function validateSettings(input: unknown): Settings {
     });
   }
 
+  const rawModelReasoning = root.modelReasoning === undefined ? {} : object(root.modelReasoning, "modelReasoning");
+  const modelReasoning: Record<string, ReasoningEffort> = {};
+  for (const [modelName, value] of Object.entries(rawModelReasoning)) {
+    // Stale entries for removed models are dropped, matching other nested maps.
+    if (!Object.hasOwn(models, modelName)) continue;
+    if (value === undefined || value === null || value === "") continue;
+    if (typeof value !== "string" || !REASONING_EFFORTS.includes(value as ReasoningEffort)) {
+      throw new SettingsValidationError(
+        `modelReasoning.${modelName} must be one of: ${REASONING_EFFORTS.join(", ")}, or empty.`
+      );
+    }
+    modelReasoning[modelName] = value as ReasoningEffort;
+  }
+
   const modelCatalogsRaw = root.modelCatalogs === undefined ? {} : object(root.modelCatalogs, "modelCatalogs");
   const modelCatalogs: Record<string, string[]> = {};
   for (const [providerName, values] of Object.entries(modelCatalogsRaw)) {
@@ -424,6 +438,7 @@ export function validateSettings(input: unknown): Settings {
     },
     providers,
     models,
+    ...(Object.keys(modelReasoning).length ? { modelReasoning } : {}),
     proxies: [...new Set(proxies)],
     modelCatalogs,
     modelAvailability,
@@ -603,6 +618,7 @@ export class SettingsStore {
       server: { ...server, hasProxyApiKey: Boolean(proxyApiKey) },
       providers,
       models: settings.models,
+      modelReasoning: settings.modelReasoning || {},
       proxies: settings.proxies || [],
       modelCatalogs: settings.modelCatalogs || {},
       modelAvailability: settings.modelAvailability || {},
@@ -708,6 +724,15 @@ export class SettingsStore {
         }
       }
       if (update.models) next.models = structuredClone(update.models);
+      if (update.modelReasoning !== undefined) {
+        const entries = Object.entries(object(update.modelReasoning, "modelReasoning"));
+        const nextModelReasoning: Record<string, ReasoningEffort> = {};
+        for (const [name, value] of entries) {
+          if (value === "" || value === null || value === undefined) continue;
+          nextModelReasoning[name] = value as ReasoningEffort;
+        }
+        next.modelReasoning = nextModelReasoning;
+      }
       if (update.proxies !== undefined) next.proxies = structuredClone(update.proxies);
       const rawUpdate = update as SettingsUpdate & {
         modelCatalogs?: Settings["modelCatalogs"];
