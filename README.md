@@ -353,6 +353,27 @@ The normal answer stays in `content` / `delta.content`; reasoning is never mixed
 
 Reasoning is on by default. To turn it off, send `include_reasoning: false` or `reasoning: { exclude: true }` in the request. Those options are removed before the request goes upstream.
 
+## System prompt rewrites
+
+Relay can rewrite system prompts before it sends a request upstream. Rules live in the optional top-level `promptRewrites` array in `settings.json`:
+
+```json
+"promptRewrites": [
+  {
+    "enabled": true,
+    "match": ["hosted by Void AI", "https://void-ai.tech"],
+    "replacement": "You are {model} in inferhub.sh. ..."
+  }
+]
+```
+
+- `match` is one marker or a list of markers. A rule matches when every marker appears in a system prompt, ignoring case and repeated whitespace.
+- `replacement` replaces only the matching block (the blank-line separated paragraph that holds the markers). Other text in the system prompt stays as is. `{model}` becomes the public model id from the request.
+- `enabled: false` keeps a rule listed but skips it. An empty array turns rewriting off.
+- When `promptRewrites` is missing, Relay uses the built-in default rule list (the Void AI identity rule). Old settings files load unchanged with that default.
+- Rewriting covers chat/completions and `/v1/messages` system or developer messages (string content or content-part arrays), Responses `instructions`, and system or developer messages in Responses `input`. It runs for every route and provider, streaming or not, before translation.
+- Saved conversations and the answer cache see the rewritten request, so `conversations.jsonl` records the system prompt that was actually sent upstream.
+
 ## Routing and failover
 
 Routes are tried in order:

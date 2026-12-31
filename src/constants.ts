@@ -1,3 +1,4 @@
+import { DEFAULT_PROMPT_REWRITES } from "./prompt-rewrites.js";
 import type { Settings } from "./types.js";
 
 export const POLLINATIONS_STEALTH_PROVIDER = "pollinations-stealth";
@@ -52,5 +53,6 @@ export const DEFAULT_SETTINGS: Settings = {
         enabled: true
       }
     ]
-  }
+  },
+  promptRewrites: DEFAULT_PROMPT_REWRITES
 };

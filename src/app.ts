@@ -8,6 +8,7 @@ import { Agent, fetch as undiciFetch } from "undici";
 import { listAudit, resetAudit } from "./audit.js";
 import { BackgroundJob, type BackgroundJobStatus } from "./background-job.js";
 import { ErrorLog } from "./error-log.js";
+import { createCurlFetch } from "./curl.js";
 import { PluginRegistry } from "./plugins.js";
 import { enabledKeyEntries, maskSecrets, providerBaseUrl, providerHeaders, providerKeyPool, routeListed, upstreamErrorMessage, validateProxyAddress } from "./providers.js";
 import { openAiError, ProxyService, type FetchImplementation, type ProxyEndpoint } from "./proxy.js";
@@ -1159,13 +1160,16 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
     };
     const cloudflare = name === "cloudflare";
     if (cloudflare && !candidate.accountId?.trim()) throw new SettingsValidationError("Cloudflare requires an account ID.");
+    // "curl" providers are probed with the system curl binary, matching how
+    // their proxied requests are sent.
+    const probeFetch = candidate.transport === "curl" || candidate.proxyUrl ? createCurlFetch(candidate.proxyUrl) : fetchImpl;
     for (const apiKey of providerKeyPool(candidate)) {
       try {
         const pluginDiscovery = await plugins.discoverModels({
           providerName: name,
           provider: candidate,
           apiKey,
-          fetch: fetchImpl,
+          fetch: probeFetch,
           timeoutMs
         });
         if (pluginDiscovery) {
@@ -1184,7 +1188,7 @@ export async function buildApp(store: SettingsStore, options: AppOptions = {}): 
         const discoveryUrl = cloudflare
           ? `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(candidate.accountId!.trim())}/ai/models/search?per_page=1000`
           : `${plugins.baseUrl(name, candidate, defaultBaseUrl)}/models`;
-        const response = await fetchImpl(discoveryUrl, {
+        const response = await probeFetch(discoveryUrl, {
           headers: plugins.headers(name, { ...candidate, apiKey }, providerHeaders({ ...candidate, apiKey })),
           signal: AbortSignal.timeout(timeoutMs)
         });

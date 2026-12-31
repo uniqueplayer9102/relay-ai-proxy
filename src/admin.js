@@ -472,6 +472,8 @@ function renderProviders() {
           <label class="field"><span>Visibility</span><select data-field="visibility"><option value="public" ${provider.visibility !== "private" ? "selected" : ""}>Public · listed</option><option value="private" ${provider.visibility === "private" ? "selected" : ""}>Private · unlisted</option></select></label>
           <label class="field"><span>Upstream API</span><select data-field="upstreamApi"><option value="" ${!provider.upstreamApi ? "selected" : ""}>Any compatible endpoint</option><option value="chat/completions" ${provider.upstreamApi === "chat/completions" ? "selected" : ""}>Chat Completions</option><option value="responses" ${provider.upstreamApi === "responses" ? "selected" : ""}>Responses</option><option value="anthropic" ${provider.upstreamApi === "anthropic" ? "selected" : ""}>Anthropic Messages · translated</option></select></label>
           <label class="field"><span>Authentication</span><select data-field="authHeader"><option value="Bearer" ${provider.authHeader === "Bearer" ? "selected" : ""}>Bearer token</option><option value="None" ${provider.authHeader === "None" ? "selected" : ""}>No authentication</option></select></label>
+          <label class="field"><span>Transport</span><select data-field="transport"><option value="" ${provider.transport !== "curl" ? "selected" : ""}>Built-in fetch</option><option value="curl" ${provider.transport === "curl" ? "selected" : ""}>System curl</option></select><small>System curl runs the installed <code>curl</code> binary, uses the OS trust store and honors its proxy environment variables. Useful when fetch cannot reach a provider from this host.</small></label>
+          <label class="field"><span>Proxy URL</span><input data-field="proxyUrl" value="${escapeHtml(provider.proxyUrl || "")}" autocomplete="off" spellcheck="false" placeholder="socks5h://user:pass@host:1080 or http://host:3128"><small>Optional. Routes only this provider through a proxy using curl (setting it switches the provider to curl). Supports http, https, socks4, socks4a, socks5 and socks5h. Leave empty for a direct connection.</small></label>
           ${name === "cloudflare"
             ? `<label class="field"><span>Cloudflare account ID</span><input data-field="accountId" value="${escapeHtml(provider.accountId || "")}" autocomplete="off" placeholder="Account ID"><small>The Workers AI URL is generated automatically.</small></label>`
             : `<label class="field"><span>Endpoint URL</span><input data-field="baseUrl" value="${escapeHtml(provider.baseUrl)}" autocomplete="url" spellcheck="false"></label>`}
@@ -708,6 +710,8 @@ function readProviderCard(name) {
     description: $("[data-field='description']", card).value.trim(),
     visibility: $("[data-field='visibility']", card).value,
     upstreamApi: $("[data-field='upstreamApi']", card).value || null,
+    transport: $("[data-field='transport']", card)?.value || null,
+    proxyUrl: $("[data-field='proxyUrl']", card)?.value.trim() || null,
     ...($("[data-field='chatViaResponses']", card)?.checked && $("[data-field='upstreamApi']", card).value === "responses" ? { chatViaResponses: true } : {}),
     ...(name === "hanzo" ? { autoMint: $("[data-field='autoMint']", card)?.checked !== false } : {}),
     ...(current.fixedModel ? { fixedModel: current.fixedModel } : {})
@@ -1351,7 +1355,7 @@ $("#add-provider-form").addEventListener("submit", event => {
   try { endpoint = normalizeEndpoint($("#provider-url").value, $("#provider-upstream").value); } catch (error) { return toast(error.message, "error"); }
   // Preserve all existing fields, including unsaved key edits, when adding a card.
   const draftCards = $$("[data-provider-card]").map(card => card.cloneNode(true));
-  settings.providers[name] = { enabled: true, ...endpoint, title: $("#provider-title").value.trim() || name, description: $("#provider-description").value.trim(), visibility: $("#provider-visibility").value, authHeader: $("#provider-auth").value, ...(endpoint.upstreamApi === "responses" && $("#provider-chat-translation").checked ? { chatViaResponses: true } : {}), hasApiKey: false, apiKeyCount: 0 };
+  settings.providers[name] = { enabled: true, ...endpoint, title: $("#provider-title").value.trim() || name, description: $("#provider-description").value.trim(), visibility: $("#provider-visibility").value, authHeader: $("#provider-auth").value, ...(endpoint.upstreamApi === "responses" && $("#provider-chat-translation").checked ? { chatViaResponses: true } : {}), ...($("#provider-transport").value === "curl" ? { transport: "curl" } : {}), ...($("#provider-proxy").value.trim() ? { proxyUrl: $("#provider-proxy").value.trim() } : {}), hasApiKey: false, apiKeyCount: 0 };
   renderProviders();
   for (const draft of draftCards) {
     const fresh = $(`[data-provider-card="${CSS.escape(draft.dataset.providerCard)}"]`);

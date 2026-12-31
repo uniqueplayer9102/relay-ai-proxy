@@ -72,6 +72,10 @@ export interface ProviderSettings {
   upstreamApi?: "chat/completions" | "responses" | "anthropic";
   /** Accept OpenAI chat completions and translate them to the Responses API. */
   chatViaResponses?: boolean;
+  /** Upstream HTTP transport. Omitted or "fetch" uses Node's fetch; "curl" runs the system curl binary. */
+  transport?: "fetch" | "curl";
+  /** Proxy URL for this provider (http, https, socks4, socks4a, socks5 or socks5h). Forces the curl transport. */
+  proxyUrl?: string;
   /** When set, every route using this provider must use this exact model. */
   fixedModel?: string;
   /** Dead keys stay listed here until a manual or successful test re-enables them. */
@@ -90,6 +94,15 @@ export interface RouteSettings {
   enabled: boolean;
   /** Limits for this provider/model route. A key's own limit wins over this. */
   limits?: KeyLimits;
+}
+
+export interface PromptRewriteRule {
+  /** Set false to keep the rule listed but skip it. Omitted means enabled. */
+  enabled?: boolean;
+  /** Markers that must all appear in a system prompt, case and whitespace insensitive. */
+  match: string[];
+  /** Replacement text for the matching block. {model} becomes the public model id. */
+  replacement: string;
 }
 
 export interface ServerSettings {
@@ -148,6 +161,8 @@ export interface Settings {
   modelAvailability?: Record<string, Record<string, boolean>>;
   /** Optional Hugging Face chat-log export target. */
   huggingFace?: HuggingFaceSettings;
+  /** System prompt rewrite rules applied before requests go upstream. Missing means the default list. */
+  promptRewrites?: PromptRewriteRule[];
 }
 
 export interface PublicProviderSettings extends Omit<ProviderSettings, "apiKey" | "apiKeys" | "disabledKeys" | "keyLimits"> {
@@ -170,9 +185,13 @@ export interface PublicSettings {
   usage?: UsageSnapshot;
 }
 
-export interface ProviderSettingsUpdate extends Partial<Omit<ProviderSettings, "apiKey" | "apiKeys" | "upstreamApi" | "limits" | "keyLimits">> {
+export interface ProviderSettingsUpdate extends Partial<Omit<ProviderSettings, "apiKey" | "apiKeys" | "upstreamApi" | "transport" | "proxyUrl" | "limits" | "keyLimits">> {
   /** Undefined keeps the preference; null removes the API restriction. */
   upstreamApi?: ProviderSettings["upstreamApi"] | null;
+  /** Undefined keeps the current transport; null restores the default fetch transport. */
+  transport?: ProviderSettings["transport"] | null;
+  /** Undefined keeps the current proxy; null or an empty string clears it. */
+  proxyUrl?: ProviderSettings["proxyUrl"] | null;
   /** Undefined keeps the current key, null clears it, and a string replaces it. */
   apiKey?: string | null;
   /** Indices refer to the saved pool; removals win over replacements at the same index. */

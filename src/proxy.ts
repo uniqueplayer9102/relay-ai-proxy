@@ -8,6 +8,7 @@ import { KeyConcurrencyError, KeyLeaseManager, type KeyCapacityPool, type KeyEnt
 import { ModelConcurrencyLimiter } from "./model-limits.js";
 import { PluginRegistry } from "./plugins.js";
 import { createResponsesStreamTransform, fromResponsesResponse, toResponsesRequest } from "./responses.js";
+import { applyPromptRewrites } from "./prompt-rewrites.js";
 import { applyOpenAiChatReasoning, applyResponsesReasoning, ReasoningError, resolveReasoning, responseReasoningOptions, stripResponseReasoningOptions, type ReasoningOverride } from "./reasoning.js";
 import { enabledKeyEntries, isKeyAuthFailure, maskSecrets, providerBaseUrl, providerHeaders, retryableStatus, routeAvailable, routeSupportsEndpoint, upstreamErrorMessage } from "./providers.js";
 import { recordCacheTokens, recordContinuation, recordKeyFailover, recordRequest, recordStream, recordUpstreamAttempt, recordUpstreamError } from "./stats.js";
@@ -15,6 +16,7 @@ import { extractFromCompletion, extractFromResponseText, recordConversation, Sse
 import { AnswerCache } from "./answer-cache.js";
 import { estimateCost } from "./pricing.js";
 import { KeyUsageTracker, resolveKeyLimits } from "./key-usage.js";
+import { createCurlFetch, curlFetch } from "./curl.js";
 import type { SettingsStore } from "./settings.js";
 import type { ProviderSettings, RouteSettings, Settings } from "./types.js";
 
@@ -182,8 +184,15 @@ export class ProxyService {
     private readonly plugins: PluginRegistry = new PluginRegistry(),
     private readonly leases: KeyLeaseManager = new KeyLeaseManager(),
     private readonly usage: KeyUsageTracker = new KeyUsageTracker(),
-    private readonly capacityWaitMs: number = CAPACITY_WAIT_MS
+    private readonly capacityWaitMs: number = CAPACITY_WAIT_MS,
+    private readonly curlFetchImpl: FetchImplementation = curlFetch
   ) {}
+
+  /** Providers can opt into the system curl binary with transport: "curl"; a proxyUrl also implies curl. */
+  private fetchFor(provider: Pick<ProviderSettings, "transport" | "proxyUrl">): FetchImplementation {
+    if (provider.proxyUrl) return createCurlFetch(provider.proxyUrl);
+    return provider.transport === "curl" ? this.curlFetchImpl : this.fetchImpl;
+  }
 
   close(): void {
     for (const controller of this.activeRequests) controller.abort(new Error("Server shutting down."));
@@ -220,7 +229,11 @@ export class ProxyService {
     // once, then travels the normal route; every answer is translated back.
     const anthropicInbound = options.anthropicInbound === true;
     const inboundBody = request.body as Record<string, unknown>;
-    const requestBodyRecord = anthropicInbound ? toOpenAiChatBody(inboundBody, publicModel) : inboundBody;
+    let requestBodyRecord = anthropicInbound ? toOpenAiChatBody(inboundBody, publicModel) : inboundBody;
+    // Apply system prompt rewrite rules before caching, translation or saving the conversation.
+    if (endpoint !== "embeddings") {
+      requestBodyRecord = applyPromptRewrites(requestBodyRecord, settings.promptRewrites, publicModel);
+    }
     const inputTokens = anthropicInbound ? estimateTokens(inboundBody) : 0;
     const streamingRequest = requestBodyRecord.stream === true;
     const sendError = (status: number, message: string, type: string, code?: string): FastifyReply => {
@@ -699,7 +712,7 @@ export class ProxyService {
         upstreamHeaders.Accept = "text/event-stream";
         upstreamHeaders["Accept-Encoding"] = "identity";
       }
-      const upstream = await this.fetchImpl(prepared.url, {
+      const upstream = await this.fetchFor(provider)(prepared.url, {
         method: "POST",
         headers: upstreamHeaders,
         body: JSON.stringify(prepared.body),
@@ -1217,7 +1230,7 @@ export class ProxyService {
         segController = new AbortController();
         const headerTimer = setTimeout(() => segController.abort(new Error(`Provider timed out after ${settings.server.timeoutMs} ms.`)), settings.server.timeoutMs);
         try {
-          segUpstream = await this.fetchImpl(prepared.url, {
+          segUpstream = await this.fetchFor(ctx.settings.providers[route.provider])(prepared.url, {
             method: "POST",
             headers: { ...upstreamHeaders, "Content-Type": "application/json" },
             body: JSON.stringify({ ...prepared.body, model: route.model, messages: history, stream: true }),

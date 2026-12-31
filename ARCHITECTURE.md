@@ -30,7 +30,7 @@ sequenceDiagram
         loop each route in order
             P->>K: acquire least-used enabled key
             P->>U: canUse(key limits) + recordRequest
-            P->>P: translate or rewrite request (Anthropic, Responses, reasoning, plugins)
+            P->>P: prompt rewrites, then translate or rewrite request (Anthropic, Responses, reasoning, plugins)
             P->>F: POST upstream (hard timeout, then idle timeout)
             alt non-2xx
                 P->>P: classify auth, cooldown 402/429, record error + audit attempt
@@ -51,6 +51,7 @@ Key points about the pipeline:
 - **Failover happens before any byte reaches the client.** Auth errors, 404/422, 408, 409, 429, and 5xx release the key and try the next enabled key, then the next route. A non-retryable status (for example 400) is returned once every key on that route has been tried.
 - **Cooldowns have two strengths.** A 402 or a 429 with `Retry-After` is a hard cooldown: the same request will not retry that key. A bare 429 is a soft cooldown: other requests skip the key for a minute, but the current request may retry it after the backoff. `hasRetryCandidate()` ignores hard-cooled keys when deciding whether another round is worth starting.
 - **Concurrency limits wait, not fail.** A per-model limit (`modelConcurrent.<publicModel>`) counts each request from acceptance until its response ends, including time spent waiting for a key, and applies across every provider and key. A per-key `concurrent` limit applies on top. When either limit is full the request waits (woken on release, 60 s bound) and returns 429 `key_limits_reached` with `Retry-After: 5` on timeout. Rate and token limits still fail at once. The wait aborts on client disconnect and shutdown.
+- **Prompt rewrites run before translation and logging.** `applyPromptRewrites()` in `src/prompt-rewrites.ts` checks each rule in `settings.promptRewrites` against system and developer prompts (chat messages, Anthropic-inbound system text, Responses `instructions` and `input` messages). A matching block is replaced; unrelated text around it stays. The rewrite happens once before the answer cache key, conversation record, and per-route translation, so every provider and route sends the rewritten prompt and saved conversations record what was actually sent upstream. Missing `promptRewrites` in an old settings file loads the default rule list.
 - **Streams take over the reply.** Translated Anthropic and Responses streams stay on the Fastify reply path. OpenAI-compatible SSE is hijacked, written through a heartbeat and idle watchdog, and continues automatically when the upstream drops mid-content (up to `AI_PROXY_MAX_CONTINUATIONS`, default 5). The key lease stays held until the stream closes.
 - **Prompt cache tokens are tracked.** Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens` and OpenAI/Responses `prompt_tokens_details.cached_tokens` become a per-request breakdown, per-key and per-model rolling totals in `key-usage.json`, and the prompt-cache columns in the Requests and Overview views.
 
@@ -63,6 +64,7 @@ Key points about the pipeline:
 | `src/proxy.ts` | `ProxyService.forward` with `tryRoute`, `runAttempt`, translated-stream helpers, pass-through stream pump, usage settlement, and audit finalization. |
 | `src/providers.ts` | Key pool helpers, auth-failure classification, route compatibility, secret masking, base URL and header construction, proxy address validation. |
 | `src/settings.ts` | Strict validation of `settings.json`, atomic writes, revision counter, `disableKey` / `enableKey` queue, public settings projection with masked key states. |
+| `src/prompt-rewrites.ts` | System prompt rewrite rules: marker matching, block replacement with `{model}`, and the default rule list. |
 | `src/active-requests.ts` | In-memory registry of proxy requests in flight, with masked key labels and read-time durations. No prompts, replies, tokens or client addresses. |
 | `src/key-pool.ts` | `KeyLeaseManager`: usage-balanced leasing by share of the key's RPM limit, in-flight and last-used tiebreaks, soft/hard cooldown parking, cooled counts, and the shared `waitForFreeSlot` waiter. |
 | `src/model-limits.ts` | `ModelConcurrencyLimiter`: per-public-model in-flight counts and the model-level capacity wait. |

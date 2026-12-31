@@ -6,11 +6,13 @@ import {
   POLLINATIONS_STEALTH_MODEL,
   POLLINATIONS_STEALTH_PROVIDER
 } from "./constants.js";
+import { DEFAULT_PROMPT_REWRITES } from "./prompt-rewrites.js";
 import { REASONING_EFFORTS, type ReasoningEffort } from "./reasoning.js";
 import { validateProxyAddress } from "./providers.js";
 import type {
   HuggingFaceSettings,
   KeyLimits,
+  PromptRewriteRule,
   ProviderSettings,
   PublicHuggingFaceSettings,
   PublicSettings,
@@ -178,6 +180,29 @@ function validateBaseUrl(value: unknown, name: string, required: boolean): strin
   return raw.replace(/\/+$/, "");
 }
 
+function parsePromptRewrites(value: unknown): PromptRewriteRule[] {
+  if (value === undefined) return structuredClone(DEFAULT_PROMPT_REWRITES);
+  if (!Array.isArray(value)) throw new SettingsValidationError("promptRewrites must be an array of rewrite rules.");
+  return value.map((entry, index) => {
+    const rule = object(entry, `promptRewrites[${index}]`);
+    let enabled: boolean | undefined;
+    if (rule.enabled !== undefined) enabled = boolean(rule.enabled, `promptRewrites[${index}].enabled`);
+    const rawMatch = typeof rule.match === "string" ? [rule.match] : rule.match;
+    if (!Array.isArray(rawMatch) || rawMatch.length === 0) {
+      throw new SettingsValidationError(`promptRewrites[${index}].match must be a non-empty string or an array of strings.`);
+    }
+    const match = rawMatch.map((marker, markerIndex) => text(marker, `promptRewrites[${index}].match[${markerIndex}]`, 2000));
+    if (typeof rule.replacement !== "string" || rule.replacement.length > 20_000) {
+      throw new SettingsValidationError(`promptRewrites[${index}].replacement must be a string of at most 20000 characters.`);
+    }
+    return {
+      ...(enabled === undefined ? {} : { enabled }),
+      match,
+      replacement: rule.replacement
+    };
+  });
+}
+
 export function validateSettings(input: unknown): Settings {
   const root = object(input, "settings");
   const rawServer = object(root.server, "server");
@@ -264,6 +289,29 @@ export function validateSettings(input: unknown): Settings {
     if (chatViaResponses === true && upstreamApi !== "responses") {
       throw new SettingsValidationError(`providers.${name}.chatViaResponses requires upstreamApi to be responses.`);
     }
+    const transport = provider.transport;
+    if (transport !== undefined && transport !== "fetch" && transport !== "curl") {
+      throw new SettingsValidationError(`providers.${name}.transport must be fetch or curl.`);
+    }
+    let proxyUrl: string | undefined;
+    if (provider.proxyUrl !== undefined && provider.proxyUrl !== null) {
+      if (typeof provider.proxyUrl !== "string") {
+        throw new SettingsValidationError(`providers.${name}.proxyUrl must be a string.`);
+      }
+      const rawProxy = provider.proxyUrl.trim();
+      if (rawProxy) {
+        let parsedProxy: URL;
+        try {
+          parsedProxy = new URL(rawProxy);
+        } catch {
+          throw new SettingsValidationError(`providers.${name}.proxyUrl must be a valid proxy URL.`);
+        }
+        if (!["http:", "https:", "socks4:", "socks4a:", "socks5:", "socks5h:"].includes(parsedProxy.protocol) || !parsedProxy.hostname) {
+          throw new SettingsValidationError(`providers.${name}.proxyUrl must use http, https, socks4, socks4a, socks5 or socks5h.`);
+        }
+        proxyUrl = rawProxy;
+      }
+    }
     providers[name] = {
       enabled,
       baseUrl: validateBaseUrl(provider.baseUrl, `providers.${name}.baseUrl`, name !== "cloudflare"),
@@ -280,7 +328,9 @@ export function validateSettings(input: unknown): Settings {
       ...(visibility === undefined ? {} : { visibility }),
       ...(autoMint === undefined ? {} : { autoMint }),
       ...(upstreamApi === undefined ? {} : { upstreamApi }),
-      ...(chatViaResponses === undefined ? {} : { chatViaResponses })
+      ...(chatViaResponses === undefined ? {} : { chatViaResponses }),
+      ...(transport === undefined ? {} : { transport }),
+      ...(proxyUrl === undefined ? {} : { proxyUrl })
     };
   }
 
@@ -384,6 +434,8 @@ export function validateSettings(input: unknown): Settings {
     huggingFace = parseHuggingFaceConfig(root.huggingFace);
   }
 
+  const promptRewrites = parsePromptRewrites(root.promptRewrites);
+
   let pricing: import("./pricing.js").PriceTable | undefined;
   if (rawServer.pricing !== undefined && rawServer.pricing !== null && rawServer.pricing !== "") {
     pricing = parsePricing(rawServer.pricing, "server.pricing");
@@ -457,7 +509,8 @@ export function validateSettings(input: unknown): Settings {
     proxies: [...new Set(proxies)],
     modelCatalogs,
     modelAvailability,
-    ...(huggingFace === undefined ? {} : { huggingFace })
+    ...(huggingFace === undefined ? {} : { huggingFace }),
+    promptRewrites
   };
 }
 
@@ -549,6 +602,8 @@ export function applyProviderUpdate(current: ProviderSettings, input: unknown, n
   if (Object.keys(keyLimits).length) next.keyLimits = keyLimits;
   else delete next.keyLimits;
   if (safeChanges.upstreamApi === null) delete next.upstreamApi;
+  if (safeChanges.transport === null) delete next.transport;
+  if (safeChanges.proxyUrl === null || (typeof safeChanges.proxyUrl === "string" && !safeChanges.proxyUrl.trim())) delete next.proxyUrl;
   return next;
 }
 

@@ -145,6 +145,8 @@
             <label class="toggle-row"><span>Accept Chat Completions · translate to Responses</span><span class="switch"><input id="provider-chat-translation" type="checkbox"><span class="switch-track"></span></span></label>
             <div class="form-grid two">
               <label class="field"><span>Authentication</span><select id="provider-auth"><option value="Bearer">Bearer token</option><option value="None">No authentication</option></select></label>
+              <label class="field"><span>Transport</span><select id="provider-transport"><option value="">Built-in fetch</option><option value="curl">System curl</option></select></label>
+              <label class="field"><span>Proxy URL</span><input id="provider-proxy" autocomplete="off" spellcheck="false" placeholder="socks5h://user:pass@host:1080 (optional)"></label>
               <div class="form-actions align-end"><button class="button primary small" type="submit">Add provider</button><button id="cancel-provider" class="button ghost small" type="button">Cancel</button></div>
             </div>
             <p class="fine-print">Add API keys after the provider appears, then save before testing.</p>
